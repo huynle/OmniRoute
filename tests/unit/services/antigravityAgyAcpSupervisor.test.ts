@@ -118,6 +118,23 @@ test("loads a persisted ACP session into a new process generation", async () => 
   });
 });
 
+test("appends trusted instructions through the official Antigravity ACP metadata", async () => {
+  const { profileDir, supervisor } = fixture();
+
+  await supervisor.createSession({
+    systemPromptAppend: "Follow the caller's formatting policy.",
+  });
+
+  const created = readFakeAgyLog(profileDir, "frames.jsonl").find(
+    (frame) => frame.method === "session/new"
+  );
+  assert.deepEqual((created?.params as Record<string, unknown>)._meta, {
+    antigravity: {
+      systemPrompt: { append: "Follow the caller's formatting policy." },
+    },
+  });
+});
+
 test("streams session updates and returns stop reason with usage", async () => {
   const { supervisor } = fixture();
   const session = await supervisor.createSession();
