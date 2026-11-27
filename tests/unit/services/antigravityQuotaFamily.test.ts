@@ -44,14 +44,15 @@ test("selectAntigravityQuotaWindowNames maps gemini-4-neon and gemini-4-hydrogen
     selectAntigravityQuotaWindowNames(quotaNames, "antigravity/gemini-4-neon-high"),
     ["gemini_session", "gemini_weekly"]
   );
-  assert.deepEqual(
-    selectAntigravityQuotaWindowNames(quotaNames, "antigravity/gemini-4-neon"),
-    ["gemini-4-neon", "gemini_session", "gemini_weekly"]
-  );
-  assert.deepEqual(
-    selectAntigravityQuotaWindowNames(quotaNames, "agy/gemini-4-hydrogen-medium"),
-    ["gemini_session", "gemini_weekly"]
-  );
+  assert.deepEqual(selectAntigravityQuotaWindowNames(quotaNames, "antigravity/gemini-4-neon"), [
+    "gemini-4-neon",
+    "gemini_session",
+    "gemini_weekly",
+  ]);
+  assert.deepEqual(selectAntigravityQuotaWindowNames(quotaNames, "agy/gemini-4-hydrogen-medium"), [
+    "gemini_session",
+    "gemini_weekly",
+  ]);
   assert.deepEqual(
     selectAntigravityQuotaWindowNames(quotaNames, "antigravity/gpt-oss-120b-medium"),
     ["claude_gpt_session", "claude_gpt_weekly"]
