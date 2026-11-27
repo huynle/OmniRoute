@@ -1,0 +1,200 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { AgyAcpBridgeError } from "../../../open-sse/services/antigravityAgyAcpSupervisor.ts";
+
+const { buildAgyAcpPromptContent, validateAgyAcpChatRequest } =
+  await import("../../../open-sse/services/antigravityAgyAcpRequest.ts");
+
+function expectUnsupported(body: Record<string, unknown>, parameter: string): void {
+  assert.throws(
+    () => validateAgyAcpChatRequest(body),
+    (error: unknown) => {
+      assert.ok(error instanceof AgyAcpBridgeError);
+      assert.equal(error.status, 422);
+      assert.equal(error.code, "agy_acp_unsupported_parameter");
+      assert.match(error.message, new RegExp(`\\b${parameter}\\b`));
+      return true;
+    }
+  );
+}
+
+test("accepts omitted controls and harmless OpenAI defaults", () => {
+  const result = validateAgyAcpChatRequest({
+    messages: [{ role: "user", content: "hello" }],
+    n: 1,
+    temperature: 1,
+    top_p: 1,
+    presence_penalty: 0,
+    frequency_penalty: 0,
+    logprobs: false,
+    top_logprobs: 0,
+    response_format: { type: "text" },
+  });
+
+  assert.equal(result.parallelToolCalls, true);
+  assert.equal(result.systemPromptAppend, null);
+});
+
+test("preserves an explicit false parallel-tool preference", () => {
+  const result = validateAgyAcpChatRequest({
+    messages: [{ role: "user", content: "hello" }],
+    parallel_tool_calls: false,
+  });
+
+  assert.equal(result.parallelToolCalls, false);
+});
+
+test("joins system and developer text as an append-only ACP system prompt", () => {
+  const result = validateAgyAcpChatRequest({
+    messages: [
+      { role: "system", content: "Follow policy A." },
+      {
+        role: "developer",
+        content: [
+          { type: "text", text: "Use concise output." },
+          { type: "text", text: "Cite sources." },
+        ],
+      },
+      { role: "user", content: "hello" },
+    ],
+  });
+
+  assert.equal(result.systemPromptAppend, "Follow policy A.\n\nUse concise output.\nCite sources.");
+});
+
+test("rejects non-text system content instead of silently dropping it", () => {
+  expectUnsupported(
+    {
+      messages: [
+        {
+          role: "system",
+          content: [
+            { type: "text", text: "Use vision." },
+            {
+              type: "image_url",
+              image_url: { url: "data:image/png;base64,AA==" },
+            },
+          ],
+        },
+      ],
+    },
+    "system_message"
+  );
+});
+
+test("rejects multiple completion choices", () => {
+  expectUnsupported({ messages: [], n: 2 }, "n");
+});
+
+test("rejects non-default exact sampling controls", () => {
+  for (const [parameter, value] of [
+    ["temperature", 0.2],
+    ["top_p", 0.9],
+    ["presence_penalty", 0.1],
+    ["frequency_penalty", -0.1],
+  ] as const) {
+    expectUnsupported({ messages: [], [parameter]: value }, parameter);
+  }
+});
+
+test("rejects seed, log probabilities, and exact token caps", () => {
+  expectUnsupported({ messages: [], seed: 42 }, "seed");
+  expectUnsupported({ messages: [], logprobs: true }, "logprobs");
+  expectUnsupported({ messages: [], top_logprobs: 2 }, "top_logprobs");
+  expectUnsupported({ messages: [], max_tokens: 100 }, "max_tokens");
+  expectUnsupported({ messages: [], max_completion_tokens: 100 }, "max_completion_tokens");
+});
+
+test("rejects audio input or output semantics", () => {
+  expectUnsupported({ messages: [], modalities: ["text", "audio"] }, "modalities");
+  expectUnsupported({ messages: [], audio: { voice: "alloy", format: "wav" } }, "audio");
+});
+
+test("rejects structured response formats", () => {
+  expectUnsupported({ messages: [], response_format: { type: "json_object" } }, "response_format");
+  expectUnsupported(
+    {
+      messages: [],
+      response_format: {
+        type: "json_schema",
+        json_schema: { name: "answer", schema: { type: "object" } },
+      },
+    },
+    "response_format"
+  );
+});
+
+test("converts ordered OpenAI text and data-url images to ACP prompt content", () => {
+  const content = buildAgyAcpPromptContent([
+    { type: "text", text: "Describe this image." },
+    {
+      type: "image_url",
+      image_url: {
+        url: "data:image/png;base64,iVBORw0KGgo=",
+        detail: "high",
+      },
+    },
+    { type: "text", text: "Be concise." },
+  ]);
+
+  assert.deepEqual(content, [
+    { type: "text", text: "Describe this image." },
+    { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+    { type: "text", text: "Be concise." },
+  ]);
+});
+
+test("converts a plain OpenAI message string to one ACP text block", () => {
+  assert.deepEqual(buildAgyAcpPromptContent("hello"), [{ type: "text", text: "hello" }]);
+});
+
+test("rejects remote image URLs until a guarded image fetch path exists", () => {
+  assert.throws(
+    () =>
+      buildAgyAcpPromptContent([
+        {
+          type: "image_url",
+          image_url: { url: "https://example.com/private.png" },
+        },
+      ]),
+    (error: unknown) => {
+      assert.ok(error instanceof AgyAcpBridgeError);
+      assert.equal(error.status, 422);
+      assert.equal(error.code, "agy_acp_remote_image_unsupported");
+      return true;
+    }
+  );
+});
+
+test("rejects malformed image data URLs", () => {
+  for (const url of [
+    "data:image/png,not-base64",
+    "data:text/plain;base64,SGVsbG8=",
+    "data:image/png;base64,not base64!",
+  ]) {
+    assert.throws(
+      () => buildAgyAcpPromptContent([{ type: "image_url", image_url: { url } }]),
+      (error: unknown) => {
+        assert.ok(error instanceof AgyAcpBridgeError);
+        assert.equal(error.code, "agy_acp_invalid_image");
+        return true;
+      }
+    );
+  }
+});
+
+test("rejects unsupported user content blocks instead of dropping them", () => {
+  assert.throws(
+    () =>
+      buildAgyAcpPromptContent([
+        { type: "input_audio", input_audio: { data: "AA==", format: "wav" } },
+      ]),
+    (error: unknown) => {
+      assert.ok(error instanceof AgyAcpBridgeError);
+      assert.equal(error.status, 422);
+      assert.equal(error.code, "agy_acp_unsupported_content");
+      return true;
+    }
+  );
+});

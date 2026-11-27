@@ -43,6 +43,7 @@ export type AgyAcpPromptResult = {
 export type AgyAcpSessionOptions = {
   cwd?: string;
   mcpServers?: JsonRecord[];
+  systemPromptAppend?: string | null;
 };
 
 export type AgyAcpSupervisorOptions = {
@@ -266,10 +267,7 @@ export class AgyAcpSupervisor {
 
   async createSession(options: AgyAcpSessionOptions = {}): Promise<AgyAcpSession> {
     await this.start();
-    const result = await this.request("session/new", {
-      cwd: options.cwd || this.options.cwd,
-      mcpServers: options.mcpServers || [],
-    });
+    const result = await this.request("session/new", this.buildSessionParams(options));
     return readSession(result);
   }
 
@@ -277,10 +275,25 @@ export class AgyAcpSupervisor {
     await this.start();
     const result = await this.request("session/load", {
       sessionId,
-      cwd: options.cwd || this.options.cwd,
-      mcpServers: options.mcpServers || [],
+      ...this.buildSessionParams(options),
     });
     return readSession(result);
+  }
+
+  private buildSessionParams(options: AgyAcpSessionOptions): JsonRecord {
+    return {
+      cwd: options.cwd || this.options.cwd,
+      mcpServers: options.mcpServers || [],
+      ...(options.systemPromptAppend
+        ? {
+            _meta: {
+              antigravity: {
+                systemPrompt: { append: options.systemPromptAppend },
+              },
+            },
+          }
+        : {}),
+    };
   }
 
   async setModel(sessionId: string, modelId: string): Promise<void> {
