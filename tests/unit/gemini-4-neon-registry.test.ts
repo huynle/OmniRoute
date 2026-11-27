@@ -97,8 +97,9 @@ test("gemini API-key provider lists gemini-4-neon", () => {
   assert.equal(m.supportsVision, true);
 });
 
-test("Neon shares the Gemini 4 quota family", () => {
-  for (const id of TIERS) assert.equal(getAntigravityQuotaFamily(`agy/${id}`), "argon");
+// #20832/#20857: Google meters Neon in the shared Gemini pool, not the Argon pool.
+test("Neon is metered in the Gemini quota family, not Argon", () => {
+  for (const id of TIERS) assert.equal(getAntigravityQuotaFamily(`agy/${id}`), "gemini");
 });
 
 test("Antigravity executor caps Neon tiers at the declared 65535, not the 16384 fallback", async () => {
