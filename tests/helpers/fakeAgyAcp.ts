@@ -28,6 +28,106 @@ let buffer = "";
 let sessionSequence = 0;
 const pendingPrompts = new Map();
 let pendingPermission = null;
+const sessionMcp = new Map();
+const permissionWaiters = new Map();
+let permissionSequence = 0;
+
+function promptText(prompt) {
+  return (prompt || [])
+    .filter((block) => block.type === "text")
+    .map((block) => block.text)
+    .join("\n");
+}
+
+function startMcp(server) {
+  const { spawn } = require("node:child_process");
+  const env = { PATH: process.env.PATH };
+  for (const entry of server.env || []) env[entry.name] = entry.value;
+  const child = spawn(server.command, server.args || [], { env, stdio: ["pipe", "pipe", "ignore"] });
+  let buf = "";
+  let nextId = 1;
+  const waiting = new Map();
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    buf += chunk;
+    let nl = buf.indexOf("\n");
+    while (nl >= 0) {
+      const msg = JSON.parse(buf.slice(0, nl));
+      buf = buf.slice(nl + 1);
+      const resolve = waiting.get(msg.id);
+      if (resolve) resolve(msg);
+      nl = buf.indexOf("\n");
+    }
+  });
+  return {
+    request(method, params) {
+      const id = nextId++;
+      return new Promise((resolve) => {
+        waiting.set(id, resolve);
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params: params || {} }) + "\n");
+      });
+    },
+    close() {
+      child.kill("SIGTERM");
+    },
+  };
+}
+
+function askPermission(sessionId, rawInput) {
+  permissionSequence += 1;
+  const id = "tool-perm-" + permissionSequence;
+  return new Promise((resolve) => {
+    permissionWaiters.set(id, resolve);
+    send({
+      id,
+      method: "session/request_permission",
+      params: {
+        sessionId,
+        toolCall: { toolCallId: "tc-" + permissionSequence, title: "submit_tool_batch", kind: "other", rawInput },
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "reject", name: "Reject", kind: "reject_once" },
+        ],
+      },
+    });
+  });
+}
+
+const textUpdate = (sessionId, text) =>
+  send({
+    method: "session/update",
+    params: {
+      sessionId,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+    },
+  });
+
+async function runToolPrompt(message, params) {
+  const sessionId = params.sessionId;
+  const server = (sessionMcp.get(sessionId) || [])[0];
+  const plan = JSON.parse(fs.readFileSync(path.join(appDataDir, "tool-plan.json"), "utf8"));
+  const mcp = startMcp(server);
+  try {
+    await mcp.request("initialize", { protocolVersion: "2025-06-18", capabilities: {} });
+    const listed = await mcp.request("tools/list");
+    log("mcp-tools.jsonl", listed.result);
+    textUpdate(sessionId, "Let me check. ");
+    const outcome = await askPermission(sessionId, plan);
+    if (outcome.outcome !== "selected" || outcome.optionId !== "allow") {
+      textUpdate(sessionId, "permission denied");
+      return send({ id: message.id, result: { stopReason: "end_turn" } });
+    }
+    const called = await mcp.request("tools/call", { name: "submit_tool_batch", arguments: plan });
+    const text = called.result.content[0].text;
+    textUpdate(sessionId, called.result.isError ? "tool error: " + text : "tool results: " + text);
+    send({
+      id: message.id,
+      result: { stopReason: "end_turn", usage: { inputTokens: 9, outputTokens: 4, totalTokens: 13 } },
+    });
+  } finally {
+    mcp.close();
+  }
+}
 
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
@@ -45,6 +145,11 @@ process.stdin.on("end", () => process.exit(0));
 function handle(message) {
   log("frames.jsonl", message);
   const params = message.params || {};
+  if (!message.method && permissionWaiters.has(message.id)) {
+    const resolve = permissionWaiters.get(message.id);
+    permissionWaiters.delete(message.id);
+    return resolve((message.result || {}).outcome || {});
+  }
   if (!message.method && message.id === "perm-1") {
     log("permissions.jsonl", message);
     const pending = pendingPermission;
@@ -90,6 +195,7 @@ function handle(message) {
       });
     }
     sessionSequence += 1;
+    sessionMcp.set("session-" + sessionSequence, params.mcpServers || []);
     return send({
       id: message.id,
       result: {
@@ -105,6 +211,7 @@ function handle(message) {
     });
   }
   if (message.method === "session/load") {
+    sessionMcp.set(params.sessionId, params.mcpServers || []);
     return send({
       id: message.id,
       result: {
@@ -148,6 +255,9 @@ function handle(message) {
           ],
         },
       });
+    }
+    if (promptText(params.prompt).includes("use tools")) {
+      return void runToolPrompt(message, params);
     }
     if (scenario === "slow") {
       pendingPrompts.set(params.sessionId, message.id);
