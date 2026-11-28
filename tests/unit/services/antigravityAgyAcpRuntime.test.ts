@@ -310,3 +310,32 @@ test("reports a missing agy binary as a local 424 that cannot trip provider resi
   assert.match(String(error.code), /^agy_acp_/);
   assert.doesNotMatch(JSON.stringify(error), /definitely-missing/);
 });
+
+test("starts a fresh session when the client's tool catalog changes, since agy caches MCP tools", async () => {
+  const { profileDir, runtime } = fixture();
+  const ask = (tools: unknown[]) =>
+    runtime.chat({
+      scope,
+      model,
+      stream: false,
+      body: {
+        tools,
+        messages:
+          tools.length === 1
+            ? [{ role: "user", content: "hi" }]
+            : [
+                { role: "user", content: "hi" },
+                { role: "assistant", content: "hello" },
+                { role: "user", content: "again" },
+              ],
+      },
+    });
+  assert.equal((await ask([weatherTool])).status, 200);
+  assert.equal((await ask([weatherTool, calendarTool])).status, 200);
+  assert.equal(sessionsCreated(profileDir), 2);
+  const listings = readFakeAgyLog(profileDir, "mcp-tools.jsonl");
+  const description = (listing: Record<string, unknown>) =>
+    String(((listing.tools as Array<{ description?: string }>)[0] ?? {}).description);
+  assert.doesNotMatch(description(listings[0]), /get_calendar/);
+  assert.match(description(listings[1]), /get_calendar/);
+});
