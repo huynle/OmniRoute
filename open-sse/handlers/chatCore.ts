@@ -2705,6 +2705,11 @@ async function handleChatCoreInner({
     connectionId,
     contextEditingEnabled,
     correlationId,
+    // Stateful local transports (agy ACP) key sessions on this, never on client input.
+    conversation: {
+      ownerId: apiKeyInfo?.id ? String(apiKeyInfo.id) : null,
+      conversationId: antigravitySessionKey ? String(antigravitySessionKey) : null,
+    },
     credentials,
     dedupEnabled,
     dedupHash,

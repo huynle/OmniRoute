@@ -52,6 +52,10 @@ import { buildGeminiTools } from "../translator/helpers/geminiToolsSanitizer.ts"
 import { sanitizeGeminiPartFunctionResponse } from "../translator/request/openai-to-gemini/helpers.ts";
 import { logger } from "../utils/logger.ts";
 import {
+  executeAgyAcpTransport,
+  isAgyAcpTransport,
+} from "../services/antigravityAgyAcpTransport.ts";
+import {
   type AntigravityCollectedStream,
   processAntigravitySSEText,
   flushAntigravitySSEText,
@@ -1354,6 +1358,21 @@ export class AntigravityExecutor extends BaseExecutor {
    * exactly the same single call as before (zero extra upstream requests).
    */
   async execute(input: ExecuteInput) {
+    // Opt-in official agy ACP transport: agy owns auth and the Google wire, so none of
+    // the direct path's OAuth, credits, project bootstrap or 429 handling applies.
+    if (isAgyAcpTransport(input.credentials?.providerSpecificData)) {
+      return executeAgyAcpTransport({
+        model: input.model,
+        body: input.body,
+        stream: input.stream,
+        signal: input.signal,
+        credentials: input.credentials as { connectionId?: string | null } & Record<
+          string,
+          unknown
+        >,
+        conversation: input.conversation,
+      });
+    }
     const physicalSendCounter: AntigravityPhysicalSendCounter = { value: 0 };
     await resolveAntigravityClientVersion(getAntigravityClientProfile(input.credentials));
 

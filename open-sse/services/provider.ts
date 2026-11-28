@@ -1,4 +1,5 @@
 // @ts-nocheck
+import { isAgyAcpTransport } from "./antigravityAgyAcpTransportFlag.ts";
 import { PROVIDERS } from "../config/constants.ts";
 import { getRegistryEntry } from "../config/providerRegistry.ts";
 import { resolveAlternateFormat } from "../config/providers/alternateFormats.ts";
@@ -485,6 +486,9 @@ export function buildProviderHeaders(provider, credentials, stream = true, body 
 
 // Get target format for provider
 export function getTargetFormat(provider, providerSpecificData: unknown = null) {
+  // An Antigravity connection on the official agy ACP transport receives OpenAI chat:
+  // agy owns the Google wire format, so the Gemini translation must not run.
+  if (provider === "antigravity" && isAgyAcpTransport(providerSpecificData)) return "openai";
   if (isOpenAICompatible(provider)) {
     // Callers pass connection.providerSpecificData, which is untyped JSON from the DB.
     const settings =

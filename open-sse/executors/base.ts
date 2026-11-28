@@ -245,6 +245,9 @@ export type ExecuteInput = {
    * `context_management.clear_tool_uses` strategy so the provider clears stale
    * tool-use blocks server-side. Honored only on the genuine `claude` path. */
   contextEditing?: { enabled: boolean } | null;
+  /** Server-resolved conversation identity (conversationTracker) and API-key owner.
+   * Read only by stateful local transports (agy ACP); never taken from the client. */
+  conversation?: { ownerId: string | null; conversationId: string | null } | null;
 };
 
 export type CountTokensInput = {
