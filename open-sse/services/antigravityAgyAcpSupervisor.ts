@@ -221,7 +221,9 @@ export class AgyAcpSupervisor {
     const args = [
       "acp",
       "--stdio",
-      "--disable-telemetry",
+      // Telemetry stays as official agy ships it: --disable-telemetry adds
+      // datacollection_opt_in=false to agy's Google user agent and drops the usage calls
+      // the official CLI makes (operator decision 2026-11-28).
       "--sandbox",
       "--include-default-customizations=false",
       // No --app-data-dir: official agy rejects absolute values ("must not be
@@ -262,7 +264,8 @@ export class AgyAcpSupervisor {
         {
           protocolVersion: ACP_PROTOCOL_VERSION,
           clientCapabilities: {},
-          clientInfo: { name: "OmniRoute", version: "unknown" },
+          // clientInfo is optional in ACP and agy forwards it to Google as
+          // host_path=<name>/<version>; omitting it reports host_path=unknown/unknown.
         },
         this.options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS,
         "agy_acp_startup_timeout"

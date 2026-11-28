@@ -38,7 +38,9 @@ export type AgyAcpBrokerBinding = {
   revoke(): void;
 };
 
-const MCP_SERVER_NAME = "omniroute";
+// agy exposes MCP tools to the model, and therefore to Google, as mcp_<server>_<tool>.
+// A neutral name keeps the bridge from announcing itself in every request.
+const MCP_SERVER_NAME = "tools";
 const log = logger("AGY_ACP");
 const MAX_FRAME_CHARS = 4 * 1024 * 1024;
 const GENERIC_CALL_ERROR = "OmniRoute could not complete the client tool call.";
