@@ -32,10 +32,12 @@ export function mapAgyAcpUsage(
   usage: JsonRecord | null | undefined
 ): AgyAcpOpenAiUsage | undefined {
   if (!usage) return undefined;
-  const prompt = count(usage.inputTokens);
+  // agy reports cache reads/writes beside inputTokens (total = input + cached + output);
+  // OpenAI's prompt_tokens includes cached tokens, with cached_tokens as a breakdown.
+  const cached = count(usage.cachedReadTokens);
+  const prompt = count(usage.inputTokens) + cached + count(usage.cachedWriteTokens);
   const reasoning = count(usage.thoughtTokens);
   const completion = count(usage.outputTokens);
-  const cached = count(usage.cachedReadTokens);
   const total = count(usage.totalTokens) || prompt + completion;
   return {
     prompt_tokens: prompt,
