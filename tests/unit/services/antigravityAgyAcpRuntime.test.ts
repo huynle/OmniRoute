@@ -22,10 +22,10 @@ test.afterEach(async () => {
   }
 });
 
-function fixture(binaryOverride?: string) {
+function fixture(binaryOverride?: string, scenario = "normal") {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-runtime-"));
   roots.push(root);
-  const fake = createFakeAgyAcp(root);
+  const fake = createFakeAgyAcp(root, scenario);
   const runtime = new AgyAcpConnectionRuntime({
     ...fake,
     binaryPath: binaryOverride ?? fake.binaryPath,
@@ -33,6 +33,7 @@ function fixture(binaryOverride?: string) {
     startupTimeoutMs: 3_000,
     requestTimeoutMs: 3_000,
     toolTimeoutMs: 3_000,
+    logPollIntervalMs: 20,
   });
   runtimes.push(runtime);
   return { root, profileDir: fake.profileDir, runtime };
@@ -353,4 +354,74 @@ test("discloses unenforced token caps in a response header instead of rejecting"
     assert.equal(response.headers.get("x-agy-acp-ignored-params"), "max_tokens");
     await response.text();
   }
+});
+
+for (const stream of [true, false]) {
+  test(`returns an upstream quota failure as HTTP 429 in seconds (stream=${stream})`, async () => {
+    const { runtime, profileDir } = fixture(undefined, "quota-429");
+    const started = Date.now();
+    const response = await runtime.chat({
+      scope,
+      model,
+      stream,
+      body: { model, stream, messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get("content-type"), "application/json");
+    const body = await json(response);
+    assert.deepEqual(body.error, {
+      message: "Antigravity quota is exhausted for this account and model; try again later",
+      type: "agy_acp_error",
+      code: "agy_acp_quota_exhausted",
+    });
+    assert.ok(Date.now() - started < 2_500, "fails on agy's 2nd retry, not after its 7th");
+    const deadline = Date.now() + 2_000;
+    while (
+      !readFakeAgyLog(profileDir, "frames.jsonl").some((f) => f.method === "session/cancel") &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(
+      readFakeAgyLog(profileDir, "frames.jsonl").some((f) => f.method === "session/cancel"),
+      "agy is told to stop retrying"
+    );
+
+    // The conversation is usable again right away (no stuck "running" turn).
+    const again = await runtime.chat({
+      scope,
+      model,
+      stream: false,
+      body: { model, messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(again.status, 429);
+  });
+}
+
+test("a slow stream still gets its 200 headers after the bounded hold", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-runtime-"));
+  roots.push(root);
+  const fake = createFakeAgyAcp(root, "quota-429");
+  const runtime = new AgyAcpConnectionRuntime({
+    ...fake,
+    cwd: root,
+    startupTimeoutMs: 3_000,
+    requestTimeoutMs: 3_000,
+    toolTimeoutMs: 3_000,
+    // No log polling: the turn stays silent, like a long think with no output yet.
+    logPollIntervalMs: 60_000,
+    streamHeaderHoldMs: 100,
+  });
+  runtimes.push(runtime);
+  const started = Date.now();
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: true,
+    body: { model, stream: true, messages: [{ role: "user", content: "hi" }] },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "text/event-stream");
+  assert.ok(Date.now() - started < 1_500);
+  await response.body?.cancel();
 });

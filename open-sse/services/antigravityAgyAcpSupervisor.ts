@@ -2,6 +2,13 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+import {
+  AgyAcpLogTail,
+  agyAcpLogDir,
+  parseAgyAcpRetryLine,
+  type AgyAcpUpstreamRetry,
+} from "./antigravityAgyAcpLog.ts";
+
 const ACP_PROTOCOL_VERSION = 1;
 const DEFAULT_STARTUP_TIMEOUT_MS = 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
@@ -53,6 +60,8 @@ export type AgyAcpSupervisorOptions = {
   cwd: string;
   startupTimeoutMs?: number;
   requestTimeoutMs?: number;
+  /** Poll interval for agy's own log (silent upstream retries). Tests shorten it. */
+  logPollIntervalMs?: number;
 };
 
 type PendingRequest = {
@@ -188,6 +197,8 @@ export class AgyAcpSupervisor {
   private readonly pending = new Map<number, PendingRequest>();
   private readonly updateListeners = new Map<string, UpdateListener>();
   private readonly permissionHandlers = new Map<string, AgyAcpPermissionHandler>();
+  private readonly retryListeners = new Set<(retry: AgyAcpUpstreamRetry) => void>();
+  private logTail: AgyAcpLogTail | null = null;
   private terminallyDisposed = false;
   private processGeneration = 0;
 
@@ -195,6 +206,14 @@ export class AgyAcpSupervisor {
 
   get generation(): number {
     return this.processGeneration;
+  }
+
+  /** agy's silent model-call retries (from its log), for every session of this process. */
+  onUpstreamRetry(listener: (retry: AgyAcpUpstreamRetry) => void): () => void {
+    this.retryListeners.add(listener);
+    return () => {
+      this.retryListeners.delete(listener);
+    };
   }
 
   get isRunning(): boolean {
@@ -240,6 +259,7 @@ export class AgyAcpSupervisor {
     this.child = child;
     this.stdoutBuffer = "";
     this.processGeneration += 1;
+    this.startLogTail(child);
 
     child.stdin.on("error", () => {});
     child.stdout.setEncoding("utf8");
@@ -545,8 +565,40 @@ export class AgyAcpSupervisor {
     }
   }
 
+  private startLogTail(child: ChildProcessWithoutNullStreams): void {
+    this.logTail?.stop();
+    this.logTail = null;
+    if (!child.pid) return;
+    const tail = new AgyAcpLogTail({
+      dir: agyAcpLogDir(this.options.profileDir),
+      pid: child.pid,
+      intervalMs: this.options.logPollIntervalMs,
+      onLine: (line) => {
+        if (this.child !== child) return;
+        const retry = parseAgyAcpRetryLine(line);
+        if (!retry) return;
+        for (const listener of [...this.retryListeners]) {
+          try {
+            listener(retry);
+          } catch {
+            // A listener's failure must not stop the others or the tail.
+          }
+        }
+      },
+    });
+    this.logTail = tail;
+    tail.start();
+  }
+
+  private stopLogTail(child: ChildProcessWithoutNullStreams): void {
+    if (this.child !== child) return;
+    this.logTail?.stop();
+    this.logTail = null;
+  }
+
   private handleProcessExit(child: ChildProcessWithoutNullStreams, error: AgyAcpBridgeError): void {
     if (this.child !== child) return;
+    this.stopLogTail(child);
     this.child = null;
     this.handshake = null;
     this.stdoutBuffer = "";
@@ -560,6 +612,7 @@ export class AgyAcpSupervisor {
   }
 
   private stopChild(child: ChildProcessWithoutNullStreams): void {
+    this.stopLogTail(child);
     if (this.child === child) {
       this.child = null;
       this.handshake = null;

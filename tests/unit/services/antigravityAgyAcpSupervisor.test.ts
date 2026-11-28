@@ -34,6 +34,7 @@ function fixture(
     cwd: root,
     startupTimeoutMs: timeouts.startupTimeoutMs ?? 2_000,
     requestTimeoutMs: timeouts.requestTimeoutMs ?? 2_000,
+    logPollIntervalMs: 20,
   });
   supervisors.add(supervisor);
   return { root, ...fake, supervisor };
@@ -296,4 +297,27 @@ test("reports a profile without an operator login as a typed login-required erro
       !/Authentication required/.test(error.message)
   );
   assert.equal(supervisor.isRunning, false);
+});
+
+test("reports agy's silent 429 retries from its own log to retry listeners", async () => {
+  const { supervisor } = fixture("quota-429", { requestTimeoutMs: 5_000 });
+  const session = await supervisor.createSession();
+  const retries: Array<Record<string, unknown>> = [];
+  const unsubscribe = supervisor.onUpstreamRetry((retry) => retries.push(retry));
+  const controller = new AbortController();
+  const prompt = supervisor.prompt(session.sessionId, [{ type: "text", text: "hi" }], {
+    signal: controller.signal,
+  });
+  prompt.catch(() => {});
+  const deadline = Date.now() + 4_000;
+  while (retries.length < 2 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  controller.abort();
+  unsubscribe();
+  assert.deepEqual(retries.slice(0, 2), [
+    { chain: "17366", attempt: 1, httpStatus: 429, reason: "ResourceExhausted" },
+    { chain: "17366", attempt: 2, httpStatus: 429, reason: "ResourceExhausted" },
+  ]);
+  await expectBridgeError(prompt, "agy_acp_cancelled", 499);
 });

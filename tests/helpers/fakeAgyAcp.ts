@@ -305,6 +305,26 @@ function handle(message) {
       pendingPrompts.set(params.sessionId, message.id);
       return;
     }
+    if (scenario === "quota-429") {
+      // Like official agy 1.5.19 on an exhausted quota: nothing over ACP, retry lines in its
+      // own log file (named by pid under $HOME/.gemini/antigravity-cli/log), until cancelled.
+      pendingPrompts.set(params.sessionId, message.id);
+      const dir = path.join(appDataDir, ".gemini", "antigravity-cli", "log");
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, "acp-server-20261128_194315-" + process.pid + ".log");
+      let attempt = 0;
+      const timer = setInterval(() => {
+        if (!pendingPrompts.has(params.sessionId) || attempt >= 7) return clearInterval(timer);
+        attempt += 1;
+        fs.appendFileSync(
+          file,
+          "I1128 22:49:38.050441   17366 run.go:308] Run: attempt " + attempt +
+            " failed (transport error (ResourceExhausted, HTTP 429): Resource has been exhausted" +
+            " (e.g. check quota).), retrying in 4s\n"
+        );
+      }, 40);
+      return;
+    }
     send({
       method: "session/update",
       params: {
