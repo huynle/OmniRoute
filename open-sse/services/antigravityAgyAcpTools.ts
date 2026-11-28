@@ -91,7 +91,7 @@ function normalizeTools(tools: unknown): NormalizedTool[] {
     const tool = asRecord(candidate);
     const fn = asRecord(tool?.function);
     const name = typeof fn?.name === "string" ? fn.name : "";
-    if (tool?.type !== "function" || !isSafeToolName(name) || names.has(name)) {
+    if (!fn || tool?.type !== "function" || !isSafeToolName(name) || names.has(name)) {
       invalidCatalog();
     }
     names.add(name);

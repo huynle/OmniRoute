@@ -134,6 +134,7 @@ export type ExecuteProviderRequestDeps = {
   connectionId: string | null | undefined;
   contextEditingEnabled?: boolean;
   correlationId: string | null | undefined;
+  conversation?: { ownerId: string | null; conversationId: string | null } | null;
   credentials: Record<string, unknown> | null | undefined;
   dedupEnabled: boolean;
   dedupHash: string | null;
@@ -206,6 +207,7 @@ export async function executeProviderRequest(
     connectionId,
     contextEditingEnabled,
     correlationId,
+    conversation,
     credentials,
     dedupEnabled,
     dedupHash,
@@ -443,6 +445,7 @@ export async function executeProviderRequest(
                         nonReplayableRequest,
                         contextEditing: { enabled: contextEditingEnabled },
                         correlationId,
+                        conversation,
                       });
                     }),
                 });
@@ -658,6 +661,7 @@ export async function executeProviderRequest(
                             nonReplayableRequest,
                             contextEditing: { enabled: contextEditingEnabled },
                             correlationId,
+                            conversation,
                           });
                         }),
                     });
