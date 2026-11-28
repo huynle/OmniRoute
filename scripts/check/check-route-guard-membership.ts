@@ -257,6 +257,12 @@ export const TRANSITIVE_SPAWN_INFRA_MODULES: Record<string, string> = {
     "worker_threads Worker for the in-repo LLMLingua ONNX worker; fixed script.",
   "src/lib/services/portProbe.ts":
     "spawn() of fixed listener lookups (lsof -nP -t -iTCP:<port> -sTCP:LISTEN, ss -tlnp, netstat), no shell; the only input is a numeric port; reached by /api/headroom/status through headroom/process.ts (#21630, owner-approved 2026-12-02).",
+  "open-sse/services/antigravityAgyAcpSupervisor.ts":
+    "spawn(OMNIROUTE_AGY_ACP_BINARY, module-constant ACP argv) for opted-in agy-acp Antigravity connections only; " +
+    "the executable comes only from the operator environment (absolute, executable; never a DB/request value), " +
+    "shell:false, allowlisted env (HOME=profile dir, PATH, locale); request content flows only as JSON-RPC over " +
+    "stdin, like geminiLiveTranscribe's ffmpeg. agy runs --sandbox and every tool permission is denied except the " +
+    "bridge's own schema-validated batch.",
 };
 
 const G09_BASELINE =
