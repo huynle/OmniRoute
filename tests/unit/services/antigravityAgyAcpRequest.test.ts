@@ -303,3 +303,62 @@ test("renders prior history as a labelled transcript for seeding a fresh session
   assert.match(text, /Tool result \(c1\):\nresult/);
   assert.match(text, /Assistant:\ndone/);
 });
+
+const { resolveAgyAcpModel } =
+  await import("../../../open-sse/services/antigravityAgyAcpRequest.ts");
+
+const catalog = [
+  { modelId: "gemini-4-neon-high" },
+  { modelId: "gemini-4-neon-low" },
+  { modelId: "gemini-4-argon-medium" },
+  { modelId: "gemini-4-argon-high" },
+  { modelId: "gemini-4-hydrogen-high" },
+  { modelId: "gemini-4-hydrogen-low" },
+  { modelId: "claude-sonnet-5-5" },
+];
+
+function expectModelError(model: string, effort: string | null, code: string) {
+  assert.throws(
+    () => resolveAgyAcpModel(model, effort, catalog),
+    (error: unknown) => error instanceof AgyAcpBridgeError && error.code === code
+  );
+}
+
+test("resolves exact agy model ids, ignoring a provider prefix and case", () => {
+  assert.equal(resolveAgyAcpModel("gemini-4-neon-high", null, catalog), "gemini-4-neon-high");
+  assert.equal(
+    resolveAgyAcpModel("antigravity/Gemini-4-Neon-Low", null, catalog),
+    "gemini-4-neon-low"
+  );
+  assert.equal(resolveAgyAcpModel("claude-sonnet-5-5", null, catalog), "claude-sonnet-5-5");
+});
+
+test("maps reasoning_effort onto the tier-suffixed agy variant", () => {
+  assert.equal(resolveAgyAcpModel("gemini-4-neon", "low", catalog), "gemini-4-neon-low");
+  assert.equal(resolveAgyAcpModel("gemini-4-argon", "high", catalog), "gemini-4-argon-high");
+  assert.equal(resolveAgyAcpModel("gemini-4-neon-high", "high", catalog), "gemini-4-neon-high");
+});
+
+test("uses OmniRoute's documented default tier for a bare model id", () => {
+  assert.equal(resolveAgyAcpModel("gemini-4-argon", null, catalog), "gemini-4-argon-medium");
+  assert.equal(resolveAgyAcpModel("gemini-4-hydrogen", null, catalog), "gemini-4-hydrogen-high");
+});
+
+test("rejects effort the model cannot honour instead of silently ignoring it", () => {
+  expectModelError("gemini-4-neon-high", "low", "agy_acp_unsupported_parameter");
+  expectModelError("gemini-4-neon", "medium", "agy_acp_unsupported_parameter");
+  expectModelError("claude-sonnet-5-5", "high", "agy_acp_unsupported_parameter");
+  expectModelError("gemini-4-neon", "turbo", "agy_acp_unsupported_parameter");
+});
+
+test("rejects models agy does not serve", () => {
+  expectModelError("gpt-9", null, "agy_acp_model_unavailable");
+});
+
+test("exposes reasoning_effort from the validated request", () => {
+  assert.equal(
+    validateAgyAcpChatRequest({ messages: [], reasoning_effort: "high" }).reasoningEffort,
+    "high"
+  );
+  assert.equal(validateAgyAcpChatRequest({ messages: [] }).reasoningEffort, null);
+});

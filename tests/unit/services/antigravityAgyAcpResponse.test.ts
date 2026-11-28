@@ -21,11 +21,12 @@ async function readSse(stream: ReadableStream<Uint8Array>): Promise<unknown[]> {
     .map((data) => (data === "[DONE]" ? data : JSON.parse(data)));
 }
 
-test("maps ACP usage onto OpenAI usage fields", () => {
+test("maps ACP usage onto OpenAI usage without double-counting thought tokens", () => {
+  // Real agy 1.5.18 receipt shape: thoughtTokens are part of outputTokens.
   assert.deepEqual(
     mapAgyAcpUsage({
       inputTokens: 10,
-      outputTokens: 4,
+      outputTokens: 7,
       thoughtTokens: 3,
       cachedReadTokens: 2,
       totalTokens: 17,

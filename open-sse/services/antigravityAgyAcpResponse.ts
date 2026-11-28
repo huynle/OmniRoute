@@ -23,14 +23,18 @@ function count(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
 }
 
-/** ACP reports output and thought tokens separately; OpenAI folds reasoning into completion. */
+/**
+ * agy's `outputTokens` already include `thoughtTokens` (live agy 1.5.18:
+ * total = input + output, with thought tokens inside output), matching OpenAI,
+ * where reasoning_tokens is a breakdown of completion_tokens, not an addend.
+ */
 export function mapAgyAcpUsage(
   usage: JsonRecord | null | undefined
 ): AgyAcpOpenAiUsage | undefined {
   if (!usage) return undefined;
   const prompt = count(usage.inputTokens);
   const reasoning = count(usage.thoughtTokens);
-  const completion = count(usage.outputTokens) + reasoning;
+  const completion = count(usage.outputTokens);
   const cached = count(usage.cachedReadTokens);
   const total = count(usage.totalTokens) || prompt + completion;
   return {

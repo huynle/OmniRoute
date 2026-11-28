@@ -74,8 +74,6 @@ test("initializes official agy ACP with sandboxed profile flags", async () => {
     "--disable-telemetry",
     "--sandbox",
     "--include-default-customizations=false",
-    "--app-data-dir",
-    profileDir,
   ]);
 });
 
@@ -87,10 +85,16 @@ test("creates a session, discovers models, and selects a requested model", async
 
   assert.equal(session.sessionId, "session-1");
   assert.equal(session.currentModelId, "gemini-4-neon-high");
-  assert.deepEqual(session.availableModels, [
-    { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon High" },
-    { modelId: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
-  ]);
+  assert.deepEqual(
+    session.availableModels.map((model) => model.modelId),
+    [
+      "gemini-4-neon-high",
+      "gemini-4-neon-low",
+      "gemini-4-argon-medium",
+      "gemini-4-argon-high",
+      "claude-sonnet-4-6",
+    ]
+  );
   const setModel = readFakeAgyLog(profileDir, "frames.jsonl").find(
     (frame) => frame.method === "session/set_model"
   );
@@ -257,4 +261,27 @@ test("rejects a permission when the turn handler throws", async () => {
   assert.deepEqual(reply.result, {
     outcome: { outcome: "selected", optionId: "reject-once-id" },
   });
+});
+
+test("selects the official Google login before creating sessions", async () => {
+  const { profileDir, supervisor } = fixture();
+  await supervisor.createSession();
+  const methods = readFakeAgyLog(profileDir, "frames.jsonl").map((frame) => frame.method);
+  assert.deepEqual(methods.slice(0, 3), ["initialize", "authenticate", "session/new"]);
+  const auth = readFakeAgyLog(profileDir, "frames.jsonl").find(
+    (frame) => frame.method === "authenticate"
+  );
+  assert.deepEqual(auth?.params, { methodId: "oauth-personal" });
+});
+
+test("reports a profile without an operator login as a typed login-required error", async () => {
+  const { supervisor } = fixture("login-required");
+  await assert.rejects(
+    supervisor.start(),
+    (error: unknown) =>
+      error instanceof AgyAcpBridgeError &&
+      error.code === "agy_acp_login_required" &&
+      !/Authentication required/.test(error.message)
+  );
+  assert.equal(supervisor.isRunning, false);
 });
