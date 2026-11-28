@@ -2708,7 +2708,10 @@ async function handleChatCoreInner({
     // Stateful local transports (agy ACP) key sessions on this, never on client input.
     conversation: {
       ownerId: apiKeyInfo?.id ? String(apiKeyInfo.id) : null,
-      conversationId: antigravitySessionKey ? String(antigravitySessionKey) : null,
+      // conversationId || sessionAffinityKey, spelled out: both parameters exist on every
+      // release branch this lands on (a derived local does not).
+      conversationId:
+        conversationId || sessionAffinityKey ? String(conversationId || sessionAffinityKey) : null,
     },
     credentials,
     dedupEnabled,
