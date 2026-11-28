@@ -27,6 +27,7 @@ log("spawns.jsonl", { args });
 let buffer = "";
 let sessionSequence = 0;
 const pendingPrompts = new Map();
+let pendingPermission = null;
 
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
@@ -44,6 +45,25 @@ process.stdin.on("end", () => process.exit(0));
 function handle(message) {
   log("frames.jsonl", message);
   const params = message.params || {};
+  if (!message.method && message.id === "perm-1") {
+    log("permissions.jsonl", message);
+    const pending = pendingPermission;
+    pendingPermission = null;
+    if (!pending) return;
+    const outcome = (message.result || {}).outcome || {};
+    const allowed = outcome.outcome === "selected" && outcome.optionId === "allow-once-id";
+    send({
+      method: "session/update",
+      params: {
+        sessionId: pending.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: allowed ? "allowed" : "denied" },
+        },
+      },
+    });
+    return send({ id: pending.promptId, result: { stopReason: "end_turn" } });
+  }
   if (message.method === "initialize") {
     if (scenario === "startup-timeout") return;
     return send({
@@ -107,6 +127,27 @@ function handle(message) {
     if (scenario === "crash-once" && !fs.existsSync(crashMarker)) {
       fs.writeFileSync(crashMarker, "1");
       process.exit(17);
+    }
+    if (scenario === "permission") {
+      pendingPermission = { sessionId: params.sessionId, promptId: message.id };
+      return send({
+        id: "perm-1",
+        method: "session/request_permission",
+        params: {
+          sessionId: params.sessionId,
+          toolCall: {
+            toolCallId: "tc-1",
+            title: "omniroute/submit_tool_batch",
+            kind: "other",
+            rawInput: { calls: [{ name: "get_weather", arguments: { city: "Austin" } }] },
+          },
+          options: [
+            { optionId: "allow-once-id", name: "Allow", kind: "allow_once" },
+            { optionId: "allow-always-id", name: "Always", kind: "allow_always" },
+            { optionId: "reject-once-id", name: "Reject", kind: "reject_once" },
+          ],
+        },
+      });
     }
     if (scenario === "slow") {
       pendingPrompts.set(params.sessionId, message.id);
