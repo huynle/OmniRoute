@@ -80,6 +80,8 @@ function scopeKey(scope: AgyAcpConversationScope): string {
 }
 
 const log = logger("AGY_ACP");
+// Not x-omniroute-*: chatCore strips that reserved prefix from upstream responses.
+export const IGNORED_PARAMS_HEADER = "x-agy-acp-ignored-params";
 
 /** Operators need agy's own reason; clients only ever see the fixed bridge message. */
 function logBridgeFailure(error: AgyAcpBridgeError): void {
@@ -117,7 +119,13 @@ export class AgyAcpConnectionRuntime {
   async chat(input: AgyAcpChatInput): Promise<Response> {
     try {
       const turn = await this.prepareTurn(input);
-      return this.respond(turn, input);
+      const ignored = validateAgyAcpChatRequest(input.body).ignoredParameters;
+      if (ignored.length > 0) {
+        log.info("agy ACP accepted unenforced parameters", { parameters: ignored });
+      }
+      const response = await this.respond(turn, input);
+      if (ignored.length > 0) response.headers.set(IGNORED_PARAMS_HEADER, ignored.join(","));
+      return response;
     } catch (error) {
       const bridge = asBridgeError(error);
       logBridgeFailure(bridge);
