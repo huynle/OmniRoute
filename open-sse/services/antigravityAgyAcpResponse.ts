@@ -119,6 +119,10 @@ export function streamAgyAcpCompletion(
         return;
       }
       const event = next.value;
+      if (event.type !== "text" && event.type !== "reasoning") {
+        // Terminal event: finish the source so its cleanup runs now.
+        void iterator.return?.();
+      }
       if (event.type === "text") {
         controller.enqueue(frame(chunk({ content: event.text }, null)));
       } else if (event.type === "reasoning") {
