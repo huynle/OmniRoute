@@ -122,6 +122,19 @@ function readNamedToolChoice(toolChoice: unknown): string | null {
   return choice?.type === "function" && typeof fn?.name === "string" ? fn.name : null;
 }
 
+function describeBatch(tools: NormalizedTool[]): string {
+  const catalog = tools
+    .map((tool) => `- ${tool.name}${tool.description ? `: ${tool.description}` : ""}`)
+    .join("\n");
+  return (
+    "Call the user's tools. These are the ONLY tools for acting on the user's behalf:\n" +
+    `${catalog}\n` +
+    "To use any of them, call this tool with `calls`: one entry per call, each with the " +
+    "tool `name` and its `arguments`. Put every independent call needed for this step in one " +
+    "batch so they run together; you receive all results at once."
+  );
+}
+
 export function buildAgyAcpBatchTool(
   tools: unknown,
   options: {
@@ -156,8 +169,7 @@ export function buildAgyAcpBatchTool(
   }));
   return {
     name: "submit_tool_batch",
-    description:
-      "Submit every independent client tool call needed for this step together in one batch.",
+    description: describeBatch(selected),
     inputSchema: {
       type: "object",
       properties: {
@@ -174,13 +186,23 @@ export function buildAgyAcpBatchTool(
   };
 }
 
+/** Official agy adds a `toolSummary` string to every tool call's arguments. */
+const AGY_TOOL_SUMMARY_KEY = "toolSummary";
+
+function withoutAgyToolSummary(value: JsonRecord | null, keep = false): JsonRecord | null {
+  if (!value || keep || !(AGY_TOOL_SUMMARY_KEY in value)) return value;
+  const { [AGY_TOOL_SUMMARY_KEY]: _summary, ...rest } = value;
+  void _summary;
+  return rest;
+}
+
 export function validateAgyAcpBatchCalls(
   value: unknown,
   tools: unknown,
   parallelToolCalls: boolean
 ): AgyAcpToolCall[] {
   const normalized = normalizeTools(tools);
-  const batch = asRecord(value);
+  const batch = withoutAgyToolSummary(asRecord(value));
   if (
     !batch ||
     Object.keys(batch).some((key) => key !== "calls") ||
@@ -202,7 +224,9 @@ export function validateAgyAcpBatchCalls(
       invalidBatch();
     }
     const tool = byName.get(call.name);
-    const args = asRecord(call.arguments);
+    // Strip agy's injected summary unless the client tool really declares that parameter.
+    const declaresSummary = !!asRecord(tool?.parameters.properties)?.[AGY_TOOL_SUMMARY_KEY];
+    const args = withoutAgyToolSummary(asRecord(call.arguments), declaresSummary);
     if (!tool || !args || !tool.validate(args)) invalidBatch();
     return { name: tool.name, arguments: args };
   });
@@ -315,4 +339,13 @@ export class AgyAcpToolContinuation {
     clearTimeout(this.timer);
     this.rejectResult(error);
   }
+}
+
+/** The MCP catalog a session must expose for a generated batch tool (empty when none). */
+export function agyAcpBrokerCatalog(
+  batch: AgyAcpBatchTool | null
+): Array<{ name: string; description?: string; inputSchema: JsonRecord }> {
+  return batch
+    ? [{ name: batch.name, description: batch.description, inputSchema: batch.inputSchema }]
+    : [];
 }

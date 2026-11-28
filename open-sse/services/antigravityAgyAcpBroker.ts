@@ -4,6 +4,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
+import { logger } from "../utils/logger.ts";
+
 type JsonRecord = Record<string, unknown>;
 
 export type AgyAcpBrokerTool = {
@@ -17,20 +19,27 @@ export type AgyAcpBrokerCallResult = {
   isError: boolean;
 };
 
+/** Handles calls while one turn is live. The catalog itself belongs to the session. */
 export type AgyAcpBrokerTurn = {
-  tools: AgyAcpBrokerTool[];
   onCall: (name: string, args: unknown) => Promise<AgyAcpBrokerCallResult>;
 };
 
 export type AgyAcpBrokerBinding = {
   /** ACP `McpServerStdio` entry handed to `session/new` / `session/load`. */
   readonly mcpServer: JsonRecord;
+  /**
+   * The session's tool catalog. agy lists MCP tools once, when the session is
+   * created or loaded, and caches the result, so this must be set before
+   * `session/new` / `session/load` and stay fixed for the session.
+   */
+  setCatalog(tools: AgyAcpBrokerTool[]): void;
   setTurn(turn: AgyAcpBrokerTurn): void;
   clearTurn(): void;
   revoke(): void;
 };
 
 const MCP_SERVER_NAME = "omniroute";
+const log = logger("AGY_ACP");
 const MAX_FRAME_CHARS = 4 * 1024 * 1024;
 const GENERIC_CALL_ERROR = "OmniRoute could not complete the client tool call.";
 
@@ -123,6 +132,7 @@ process.stdin.on("end", () => process.exit(0));
 type BindingState = {
   token: Buffer;
   turn: AgyAcpBrokerTurn | null;
+  catalog: AgyAcpBrokerTool[];
 };
 
 function asRecord(value: unknown): JsonRecord {
@@ -173,7 +183,7 @@ export class AgyAcpToolBroker {
   bind(): AgyAcpBrokerBinding {
     const tokenBytes = randomBytes(32);
     const token = tokenBytes.toString("hex");
-    const state: BindingState = { token: tokenBytes, turn: null };
+    const state: BindingState = { token: tokenBytes, turn: null, catalog: [] };
     this.bindings.set(token, state);
     const mcpServer = {
       name: MCP_SERVER_NAME,
@@ -187,6 +197,9 @@ export class AgyAcpToolBroker {
     };
     return {
       mcpServer,
+      setCatalog: (tools) => {
+        state.catalog = tools.map((tool) => ({ ...tool }));
+      },
       setTurn: (turn) => {
         state.turn = turn;
       },
@@ -242,10 +255,14 @@ export class AgyAcpToolBroker {
     const state = this.lookup(frame.token);
     if (!state) return { error: "unauthorized" };
     const turn = state.turn;
-    if (frame.op === "list") return { tools: turn ? turn.tools : [] };
+    log.debug(`broker ${String(frame.op)}`, {
+      activeTurn: !!turn,
+      tools: state.catalog.length,
+    });
+    if (frame.op === "list") return { tools: state.catalog };
     if (frame.op !== "call") return { error: "unsupported_op" };
     const name = typeof frame.name === "string" ? frame.name : "";
-    if (!turn || !turn.tools.some((tool) => tool.name === name)) {
+    if (!turn || !state.catalog.some((tool) => tool.name === name)) {
       return { text: "No client tools are available for this step.", isError: true };
     }
     try {
