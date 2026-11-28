@@ -182,8 +182,14 @@ export class AgyAcpTurn {
           });
           continue;
         }
+        if (event.type !== "text" && event.type !== "reasoning") {
+          // Release the leg before yielding a terminal event: a consumer may stop
+          // iterating right after it, leaving this generator suspended forever.
+          this.legActive = false;
+          yield event;
+          return;
+        }
         yield event;
-        if (event.type !== "text" && event.type !== "reasoning") return;
       }
     } finally {
       signal?.removeEventListener("abort", onAbort);

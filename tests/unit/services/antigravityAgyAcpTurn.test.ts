@@ -350,3 +350,20 @@ test("exposes no broker tools when tool choice is none", async () => {
   await collect(turn);
   assert.deepEqual(listed, []);
 });
+
+test("releases the leg when a consumer stops right after a terminal event", async () => {
+  const { turn } = harness(async ({ broker }) => {
+    await broker().onCall("submit_tool_batch", {
+      calls: [{ name: "get_weather", arguments: { city: "Austin" } }],
+    });
+    return { stopReason: "end_turn", usage: null };
+  });
+  turn.start();
+  const leg = turn.nextLeg();
+  const first = await leg.next();
+  assert.equal((first.value as { type: string }).type, "tool_calls");
+  // Deliberately never call leg.next()/return(): the next leg must still be allowed.
+  turn.submitToolResults([{ toolCallId: "call_1", content: "sunny" }]);
+  const second = await collect(turn);
+  assert.equal((second.at(-1) as { type: string }).type, "done");
+});
