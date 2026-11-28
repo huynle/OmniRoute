@@ -63,6 +63,18 @@ type PendingRequest = {
 
 type UpdateListener = (update: JsonRecord) => void;
 
+export type AgyAcpPermissionToolCall = {
+  toolCallId?: string;
+  title?: string;
+  kind?: string;
+  rawInput?: unknown;
+};
+
+/** Returns true only for a tool call the active turn recognizes as its own broker call. */
+export type AgyAcpPermissionHandler = (
+  toolCall: AgyAcpPermissionToolCall
+) => boolean | Promise<boolean>;
+
 function asRecord(value: unknown): JsonRecord {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
 }
@@ -171,6 +183,7 @@ export class AgyAcpSupervisor {
   private stdoutBuffer = "";
   private readonly pending = new Map<number, PendingRequest>();
   private readonly updateListeners = new Map<string, UpdateListener>();
+  private readonly permissionHandlers = new Map<string, AgyAcpPermissionHandler>();
   private terminallyDisposed = false;
   private processGeneration = 0;
 
@@ -307,6 +320,7 @@ export class AgyAcpSupervisor {
     options: {
       signal?: AbortSignal | null;
       onUpdate?: UpdateListener;
+      onPermission?: AgyAcpPermissionHandler;
       timeoutMs?: number;
     } = {}
   ): Promise<AgyAcpPromptResult> {
@@ -316,6 +330,7 @@ export class AgyAcpSupervisor {
     }
 
     if (options.onUpdate) this.updateListeners.set(sessionId, options.onUpdate);
+    if (options.onPermission) this.permissionHandlers.set(sessionId, options.onPermission);
     let rejectAbort: (error: AgyAcpBridgeError) => void = () => {};
     const aborted = new Promise<never>((_, reject) => {
       rejectAbort = reject;
@@ -343,6 +358,7 @@ export class AgyAcpSupervisor {
     } finally {
       options.signal?.removeEventListener("abort", onAbort);
       if (options.onUpdate) this.updateListeners.delete(sessionId);
+      if (options.onPermission) this.permissionHandlers.delete(sessionId);
     }
   }
 
@@ -419,7 +435,7 @@ export class AgyAcpSupervisor {
     const method = optionalString(message.method);
     const id = message.id;
     if (method && id !== undefined && id !== null) {
-      this.answerAgentRequest(child, id, method);
+      void this.answerAgentRequest(child, id, method, asRecord(message.params));
       return;
     }
     if (method === "session/update") {
@@ -440,17 +456,15 @@ export class AgyAcpSupervisor {
     pending.resolve(asRecord(message.result));
   }
 
-  private answerAgentRequest(
+  private async answerAgentRequest(
     child: ChildProcessWithoutNullStreams,
     id: unknown,
-    method: string
-  ): void {
+    method: string,
+    params: JsonRecord
+  ): Promise<void> {
     if (method === "session/request_permission") {
-      this.write(child, {
-        jsonrpc: "2.0",
-        id,
-        result: { outcome: { outcome: "cancelled" } },
-      });
+      const outcome = await this.decidePermission(params);
+      if (this.child === child) this.write(child, { jsonrpc: "2.0", id, result: { outcome } });
       return;
     }
     this.write(child, {
@@ -458,6 +472,36 @@ export class AgyAcpSupervisor {
       id,
       error: { code: -32601, message: "Method not supported" },
     });
+  }
+
+  /**
+   * Deny by default. Approval is single-use (`allow_once`) and only when the
+   * session's active turn recognizes the exact tool call; `allow_always` is
+   * never selected so a later, unrecognized call cannot inherit approval.
+   */
+  private async decidePermission(params: JsonRecord): Promise<JsonRecord> {
+    const options = (Array.isArray(params.options) ? params.options : []).map(asRecord);
+    const pick = (kind: string) =>
+      optionalString(options.find((option) => option.kind === kind)?.optionId);
+    const reject = pick("reject_once");
+    const denied = reject ? { outcome: "selected", optionId: reject } : { outcome: "cancelled" };
+
+    const sessionId = optionalString(params.sessionId);
+    const handler = sessionId ? this.permissionHandlers.get(sessionId) : undefined;
+    const allow = pick("allow_once");
+    if (!handler || !allow) return denied;
+    const toolCall = asRecord(params.toolCall);
+    try {
+      const approved = await handler({
+        toolCallId: optionalString(toolCall.toolCallId),
+        title: optionalString(toolCall.title),
+        kind: optionalString(toolCall.kind),
+        rawInput: toolCall.rawInput,
+      });
+      return approved === true ? { outcome: "selected", optionId: allow } : denied;
+    } catch {
+      return denied;
+    }
   }
 
   private handleProcessExit(child: ChildProcessWithoutNullStreams, error: AgyAcpBridgeError): void {
@@ -471,6 +515,7 @@ export class AgyAcpSupervisor {
     }
     this.pending.clear();
     this.updateListeners.clear();
+    this.permissionHandlers.clear();
   }
 
   private stopChild(child: ChildProcessWithoutNullStreams): void {

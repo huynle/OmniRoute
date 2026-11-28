@@ -204,3 +204,57 @@ test("times out initialization with a typed local error", async () => {
   await expectBridgeError(supervisor.start(), "agy_acp_startup_timeout", 504);
   assert.equal(supervisor.isRunning, false);
 });
+
+test("rejects permission requests when no turn handler approves them", async () => {
+  const { profileDir, supervisor } = fixture("permission");
+  const session = await supervisor.createSession();
+  const chunks: string[] = [];
+  await supervisor.prompt(session.sessionId, [{ type: "text", text: "go" }], {
+    onUpdate: (update) => {
+      const content = update.content as { text?: string } | undefined;
+      if (content?.text) chunks.push(content.text);
+    },
+  });
+  assert.deepEqual(chunks, ["denied"]);
+  const [reply] = readFakeAgyLog(profileDir, "permissions.jsonl");
+  assert.deepEqual(reply.result, {
+    outcome: { outcome: "selected", optionId: "reject-once-id" },
+  });
+});
+
+test("approves only once when the turn handler accepts the requested tool call", async () => {
+  const { profileDir, supervisor } = fixture("permission");
+  const session = await supervisor.createSession();
+  const seen: unknown[] = [];
+  const chunks: string[] = [];
+  await supervisor.prompt(session.sessionId, [{ type: "text", text: "go" }], {
+    onPermission: async (toolCall) => {
+      seen.push(toolCall.rawInput);
+      return true;
+    },
+    onUpdate: (update) => {
+      const content = update.content as { text?: string } | undefined;
+      if (content?.text) chunks.push(content.text);
+    },
+  });
+  assert.deepEqual(seen, [{ calls: [{ name: "get_weather", arguments: { city: "Austin" } }] }]);
+  assert.deepEqual(chunks, ["allowed"]);
+  const [reply] = readFakeAgyLog(profileDir, "permissions.jsonl");
+  assert.deepEqual(reply.result, {
+    outcome: { outcome: "selected", optionId: "allow-once-id" },
+  });
+});
+
+test("rejects a permission when the turn handler throws", async () => {
+  const { profileDir, supervisor } = fixture("permission");
+  const session = await supervisor.createSession();
+  await supervisor.prompt(session.sessionId, [{ type: "text", text: "go" }], {
+    onPermission: () => {
+      throw new Error("boom");
+    },
+  });
+  const [reply] = readFakeAgyLog(profileDir, "permissions.jsonl");
+  assert.deepEqual(reply.result, {
+    outcome: { outcome: "selected", optionId: "reject-once-id" },
+  });
+});
