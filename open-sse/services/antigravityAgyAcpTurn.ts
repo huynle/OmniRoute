@@ -1,0 +1,342 @@
+import { randomUUID } from "node:crypto";
+
+import type { AgyAcpBrokerBinding, AgyAcpBrokerCallResult } from "./antigravityAgyAcpBroker.ts";
+import {
+  AgyAcpBridgeError,
+  type AgyAcpPermissionHandler,
+  type AgyAcpPromptResult,
+} from "./antigravityAgyAcpSupervisor.ts";
+import {
+  AgyAcpToolContinuation,
+  buildAgyAcpBatchTool,
+  validateAgyAcpBatchCalls,
+  type AgyAcpOpenAiToolCall,
+} from "./antigravityAgyAcpTools.ts";
+
+type JsonRecord = Record<string, unknown>;
+
+export type AgyAcpTurnEvent =
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text: string }
+  | { type: "tool_calls"; toolCalls: AgyAcpOpenAiToolCall[] }
+  | { type: "done"; stopReason: string; usage: JsonRecord | null }
+  | { type: "error"; error: AgyAcpBridgeError };
+
+export type AgyAcpTurnState = "created" | "running" | "awaiting_tools" | "done" | "failed";
+
+export type AgyAcpToolResultInput = { toolCallId: string; content: string };
+
+export interface AgyAcpTurnDriver {
+  readonly generation: number;
+  prompt(
+    sessionId: string,
+    prompt: JsonRecord[],
+    options: {
+      signal?: AbortSignal | null;
+      onUpdate?: (update: JsonRecord) => void;
+      onPermission?: AgyAcpPermissionHandler;
+      timeoutMs?: number;
+    }
+  ): Promise<AgyAcpPromptResult>;
+}
+
+export type AgyAcpTurnOptions = {
+  supervisor: AgyAcpTurnDriver;
+  binding: AgyAcpBrokerBinding;
+  sessionId: string;
+  prompt: JsonRecord[];
+  tools?: unknown;
+  parallelToolCalls: boolean;
+  toolChoice?: unknown;
+  idFactory?: () => string;
+  /** How long a paused turn waits for the client's tool results. */
+  toolTimeoutMs?: number;
+  /** Upper bound for the whole ACP prompt, including client tool round trips. */
+  promptTimeoutMs?: number;
+  maxInvalidBatches?: number;
+};
+
+const DEFAULT_TOOL_TIMEOUT_MS = 10 * 60_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 60 * 60_000;
+const DEFAULT_MAX_INVALID_BATCHES = 3;
+
+function asRecord(value: unknown): JsonRecord {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
+}
+
+function asBridgeError(error: unknown): AgyAcpBridgeError {
+  return error instanceof AgyAcpBridgeError
+    ? error
+    : new AgyAcpBridgeError("Antigravity ACP turn failed", "agy_acp_turn_failed", 502);
+}
+
+function continuationLost(): AgyAcpBridgeError {
+  return new AgyAcpBridgeError(
+    "Antigravity ACP tool continuation was lost after process restart",
+    "agy_acp_continuation_lost",
+    409
+  );
+}
+
+function defaultToolCallId(): string {
+  return `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
+}
+
+/**
+ * One live ACP `session/prompt` spanning one or more OpenAI HTTP legs.
+ *
+ * Leg 1 streams model output until the model either finishes or submits a
+ * client tool batch. A batch suspends the ACP turn inside the pending MCP
+ * call; the next HTTP request supplies the client results, which resolve that
+ * MCP call so the same ACP turn continues. Nothing is ever replayed: process
+ * restarts, timeouts and cancellations fail the turn closed.
+ */
+export class AgyAcpTurn {
+  private phase: AgyAcpTurnState = "created";
+  private readonly events: AgyAcpTurnEvent[] = [];
+  private wake: (() => void) | null = null;
+  private readonly abort = new AbortController();
+  private continuation: AgyAcpToolContinuation | null = null;
+  private continuationGeneration = 0;
+  private failure: AgyAcpBridgeError | null = null;
+  private invalidBatches = 0;
+  private legActive = false;
+  private readonly batchTool;
+
+  constructor(private readonly options: AgyAcpTurnOptions) {
+    this.batchTool = buildAgyAcpBatchTool(options.tools, {
+      parallelToolCalls: options.parallelToolCalls,
+      toolChoice: options.toolChoice,
+    });
+  }
+
+  get state(): AgyAcpTurnState {
+    return this.phase;
+  }
+
+  get pendingToolCallIds(): string[] {
+    return this.continuation ? this.continuation.openAiToolCalls.map((call) => call.id) : [];
+  }
+
+  start(): void {
+    if (this.phase !== "created") return;
+    this.phase = "running";
+    this.options.binding.setTurn({
+      tools: this.batchTool
+        ? [
+            {
+              name: this.batchTool.name,
+              description: this.batchTool.description,
+              inputSchema: this.batchTool.inputSchema,
+            },
+          ]
+        : [],
+      onCall: (name, args) => this.onBatchCall(name, args),
+    });
+    this.options.supervisor
+      .prompt(this.options.sessionId, this.options.prompt, {
+        signal: this.abort.signal,
+        timeoutMs: this.options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS,
+        onUpdate: (update) => this.onUpdate(update),
+        onPermission: (toolCall) => this.isOwnBatch(toolCall.rawInput),
+      })
+      .then(
+        (result) => {
+          if (this.phase === "failed") return;
+          this.finish();
+          this.phase = "done";
+          this.push({ type: "done", stopReason: result.stopReason, usage: result.usage });
+        },
+        (error: unknown) => {
+          if (this.phase === "failed") return;
+          this.fail(this.phase === "awaiting_tools" ? continuationLost() : asBridgeError(error));
+        }
+      );
+  }
+
+  /** Yields events for one HTTP leg: until tool calls, completion, or failure. */
+  async *nextLeg(signal?: AbortSignal | null): AsyncGenerator<AgyAcpTurnEvent> {
+    if (this.legActive) {
+      throw new AgyAcpBridgeError(
+        "Antigravity ACP conversation already has an active request",
+        "agy_acp_invalid_turn_state",
+        409
+      );
+    }
+    this.legActive = true;
+    const onAbort = () => {
+      if (this.phase === "running") {
+        this.fail(
+          new AgyAcpBridgeError("Antigravity ACP request was cancelled", "agy_acp_cancelled", 499)
+        );
+      }
+    };
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      while (true) {
+        const event = this.events.shift();
+        if (!event) {
+          await new Promise<void>((resolve) => {
+            this.wake = resolve;
+          });
+          continue;
+        }
+        yield event;
+        if (event.type !== "text" && event.type !== "reasoning") return;
+      }
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      this.legActive = false;
+    }
+  }
+
+  submitToolResults(results: AgyAcpToolResultInput[]): void {
+    if (this.phase === "failed") throw this.failure ?? continuationLost();
+    const continuation = this.continuation;
+    if (this.phase !== "awaiting_tools" || !continuation) {
+      throw new AgyAcpBridgeError(
+        "Antigravity ACP conversation is not waiting for client tool results",
+        "agy_acp_invalid_turn_state",
+        409
+      );
+    }
+    if (this.options.supervisor.generation !== this.continuationGeneration) {
+      const error = continuationLost();
+      this.fail(error);
+      throw error;
+    }
+    const pending = new Set(this.pendingToolCallIds);
+    for (const result of results) {
+      if (!pending.has(result.toolCallId) || typeof result.content !== "string") {
+        throw new AgyAcpBridgeError(
+          "Antigravity ACP received an invalid client tool result",
+          "agy_acp_invalid_tool_result",
+          422
+        );
+      }
+    }
+    const provided = new Set(results.map((result) => result.toolCallId));
+    if ([...pending].some((id) => !provided.has(id))) {
+      throw new AgyAcpBridgeError(
+        "Antigravity ACP needs a result for every pending client tool call",
+        "agy_acp_missing_tool_results",
+        422
+      );
+    }
+    this.phase = "running";
+    for (const result of results) {
+      continuation.acceptResult(result.toolCallId, result.content, this.continuationGeneration);
+    }
+  }
+
+  cancel(error?: AgyAcpBridgeError): void {
+    if (this.phase === "done" || this.phase === "failed") return;
+    this.fail(
+      error ??
+        new AgyAcpBridgeError("Antigravity ACP request was cancelled", "agy_acp_cancelled", 499)
+    );
+  }
+
+  private isOwnBatch(rawInput: unknown): boolean {
+    if (!this.batchTool || this.phase !== "running") return false;
+    try {
+      validateAgyAcpBatchCalls(rawInput, this.allowedTools(), this.options.parallelToolCalls);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The tool catalog the generated batch schema exposes (after tool_choice filtering). */
+  private allowedTools(): unknown[] {
+    const tools = Array.isArray(this.options.tools) ? this.options.tools : [];
+    const variants = asRecord(asRecord(asRecord(this.batchTool?.inputSchema).properties).calls);
+    const names = new Set(
+      (asRecord(variants.items).oneOf as JsonRecord[] | undefined)?.map((variant) => variant.title)
+    );
+    return tools.filter((tool) => names.has(asRecord(asRecord(tool).function).name));
+  }
+
+  private async onBatchCall(name: string, args: unknown): Promise<AgyAcpBrokerCallResult> {
+    if (this.phase !== "running" || !this.batchTool || name !== this.batchTool.name) {
+      return { text: "Client tools are not available right now.", isError: true };
+    }
+    let calls;
+    try {
+      calls = validateAgyAcpBatchCalls(args, this.allowedTools(), this.options.parallelToolCalls);
+    } catch {
+      this.invalidBatches += 1;
+      if (this.invalidBatches > (this.options.maxInvalidBatches ?? DEFAULT_MAX_INVALID_BATCHES)) {
+        this.fail(
+          new AgyAcpBridgeError(
+            "Antigravity ACP produced an invalid client tool batch",
+            "agy_acp_invalid_tool_batch",
+            502
+          )
+        );
+      }
+      return {
+        text:
+          "Invalid submit_tool_batch input: every call needs a known tool name and arguments " +
+          "matching that tool's schema. Correct the batch and submit it again.",
+        isError: true,
+      };
+    }
+
+    this.continuationGeneration = this.options.supervisor.generation;
+    const continuation = new AgyAcpToolContinuation({
+      calls,
+      generation: this.continuationGeneration,
+      idFactory: this.options.idFactory ?? defaultToolCallId,
+      timeoutMs: this.options.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS,
+    });
+    this.continuation = continuation;
+    this.phase = "awaiting_tools";
+    this.push({ type: "tool_calls", toolCalls: continuation.openAiToolCalls });
+    try {
+      const batch = await continuation.result;
+      return {
+        text: JSON.stringify({
+          results: batch.results.map((result) => ({ name: result.name, content: result.content })),
+        }),
+        isError: false,
+      };
+    } catch (error) {
+      this.fail(asBridgeError(error));
+      return { text: "The client tool batch did not complete.", isError: true };
+    } finally {
+      if (this.continuation === continuation) this.continuation = null;
+    }
+  }
+
+  private onUpdate(update: JsonRecord): void {
+    const kind = update.sessionUpdate;
+    const content = asRecord(update.content);
+    const text = content.type === "text" && typeof content.text === "string" ? content.text : "";
+    if (!text) return;
+    if (kind === "agent_message_chunk") this.push({ type: "text", text });
+    else if (kind === "agent_thought_chunk") this.push({ type: "reasoning", text });
+  }
+
+  private fail(error: AgyAcpBridgeError): void {
+    if (this.phase === "done" || this.phase === "failed") return;
+    this.phase = "failed";
+    this.failure = error;
+    this.continuation?.reject(error);
+    this.finish();
+    this.abort.abort();
+    this.push({ type: "error", error });
+  }
+
+  private finish(): void {
+    this.options.binding.clearTurn();
+  }
+
+  private push(event: AgyAcpTurnEvent): void {
+    this.events.push(event);
+    const wake = this.wake;
+    this.wake = null;
+    wake?.();
+  }
+}
