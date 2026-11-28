@@ -7,7 +7,12 @@ const path = require("node:path");
 
 const args = process.argv.slice(2);
 const appDataIndex = args.indexOf("--app-data-dir");
-const appDataDir = appDataIndex >= 0 ? args[appDataIndex + 1] : process.cwd();
+if (appDataIndex >= 0 && path.isAbsolute(args[appDataIndex + 1] || "")) {
+  // Mirror official agy 1.5.18: an absolute app data dir fails session startup.
+  process.stderr.write("must not be absolute\n");
+  process.exit(2);
+}
+const appDataDir = process.env.HOME || process.cwd();
 fs.mkdirSync(appDataDir, { recursive: true });
 const scenarioFile = path.join(appDataDir, "scenario");
 const scenario = fs.existsSync(scenarioFile)
@@ -28,6 +33,7 @@ let buffer = "";
 let sessionSequence = 0;
 const pendingPrompts = new Map();
 let pendingPermission = null;
+let authenticated = false;
 const sessionMcp = new Map();
 const permissionWaiters = new Map();
 let permissionSequence = 0;
@@ -180,8 +186,22 @@ function handle(message) {
           sessionCapabilities: { resume: {}, close: {}, load: {}, list: {} },
         },
         agentInfo: { name: "Fake Antigravity ACP", version: "1.5.18-test" },
+        authMethods: [
+          { id: "oauth-personal", name: "Log in with Google" },
+          { id: "gemini-api-key", name: "Gemini API key" },
+        ],
       },
     });
+  }
+  if (message.method === "authenticate") {
+    if (scenario === "login-required") {
+      return send({ id: message.id, error: { code: -32000, message: "Authentication required" } });
+    }
+    authenticated = params.methodId === "oauth-personal";
+    return send({ id: message.id, result: {} });
+  }
+  if ((message.method === "session/new" || message.method === "session/load") && !authenticated) {
+    return send({ id: message.id, error: { code: -32000, message: "Authentication required" } });
   }
   if (message.method === "session/new") {
     if (scenario === "rpc-error") {
@@ -204,6 +224,9 @@ function handle(message) {
           currentModelId: "gemini-4-neon-high",
           availableModels: [
             { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon High" },
+            { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon Low" },
+            { modelId: "gemini-4-argon-medium", name: "Gemini 4 Argon Medium" },
+            { modelId: "gemini-4-argon-high", name: "Gemini 4 Argon High" },
             { modelId: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
           ],
         },
@@ -220,6 +243,9 @@ function handle(message) {
           currentModelId: "gemini-4-neon-high",
           availableModels: [
             { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon High" },
+            { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon Low" },
+            { modelId: "gemini-4-argon-medium", name: "Gemini 4 Argon Medium" },
+            { modelId: "gemini-4-argon-high", name: "Gemini 4 Argon High" },
             { modelId: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
           ],
         },
