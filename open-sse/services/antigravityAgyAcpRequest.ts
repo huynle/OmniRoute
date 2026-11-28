@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { AgyAcpBridgeError } from "./antigravityAgyAcpSupervisor.ts";
 
 type JsonRecord = Record<string, unknown>;
@@ -5,6 +7,7 @@ type JsonRecord = Record<string, unknown>;
 export type AgyAcpValidatedRequest = {
   parallelToolCalls: boolean;
   systemPromptAppend: string | null;
+  toolChoice: "auto" | "none";
 };
 
 export type AgyAcpPromptContent =
@@ -211,8 +214,153 @@ export function validateAgyAcpChatRequest(body: JsonRecord): AgyAcpValidatedRequ
     }
   }
 
+  // agy cannot be forced to call a tool, so "required" and named choices would
+  // silently degrade to "auto"; reject them instead.
+  if (isPresent(body.tool_choice) && body.tool_choice !== "auto" && body.tool_choice !== "none") {
+    unsupported("tool_choice");
+  }
+
   return {
     parallelToolCalls: body.parallel_tool_calls !== false,
     systemPromptAppend: readSystemPromptAppend(body),
+    toolChoice: body.tool_choice === "none" ? "none" : "auto",
   };
+}
+
+export type AgyAcpToolResult = { toolCallId: string; content: string };
+
+export type AgyAcpTurnPlan =
+  | {
+      kind: "user";
+      /** The new user message, still in OpenAI shape (converted by buildAgyAcpPromptContent). */
+      content: unknown;
+      /** Non-system messages before the new user message. */
+      history: JsonRecord[];
+      /** Number of user messages, including the new one. */
+      inputCount: number;
+      /** Fingerprint of caller-authored input before the new message. */
+      historyFingerprint: string;
+      /** Fingerprint of caller-authored input including the new message. */
+      inputFingerprint: string;
+    }
+  | {
+      kind: "tool_results";
+      results: AgyAcpToolResult[];
+      inputCount: number;
+      inputFingerprint: string;
+    };
+
+function invalidConversation(): never {
+  throw new AgyAcpBridgeError(
+    "Antigravity ACP needs a conversation ending in a user message or tool results",
+    "agy_acp_invalid_conversation",
+    422
+  );
+}
+
+/**
+ * Only caller-authored input (user messages and tool results) is fingerprinted.
+ * Assistant turns are produced by agy and clients routinely re-serialize them,
+ * so including them would make every follow-up look like divergent history.
+ */
+function fingerprint(messages: JsonRecord[]): string {
+  const hash = createHash("sha256");
+  for (const message of messages) {
+    if (message.role !== "user" && message.role !== "tool") continue;
+    hash.update(JSON.stringify([message.role, message.content ?? null]));
+    hash.update("\n");
+  }
+  return hash.digest("hex");
+}
+
+function toolResultContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (isTextMessageContent(content)) return textFromMessageContent(content);
+  throw new AgyAcpBridgeError(
+    "Antigravity ACP supports only text client tool results",
+    "agy_acp_unsupported_content",
+    422
+  );
+}
+
+/** Decide what the incoming OpenAI request asks the ACP session to do next. */
+export function planAgyAcpTurn(messages: unknown): AgyAcpTurnPlan {
+  if (!Array.isArray(messages)) invalidConversation();
+  const conversation = messages
+    .map(asRecord)
+    .filter(
+      (message): message is JsonRecord =>
+        !!message && message.role !== "system" && message.role !== "developer"
+    );
+  const last = conversation.at(-1);
+  if (!last) invalidConversation();
+  const inputCount = conversation.filter((message) => message.role === "user").length;
+
+  if (last.role === "tool") {
+    let start = conversation.length - 1;
+    while (start > 0 && conversation[start - 1].role === "tool") start -= 1;
+    const results = conversation.slice(start).map((message) => {
+      if (typeof message.tool_call_id !== "string" || !message.tool_call_id) {
+        invalidConversation();
+      }
+      return { toolCallId: message.tool_call_id, content: toolResultContent(message.content) };
+    });
+    return {
+      kind: "tool_results",
+      results,
+      inputCount,
+      inputFingerprint: fingerprint(conversation),
+    };
+  }
+
+  if (last.role !== "user") invalidConversation();
+  const history = conversation.slice(0, -1);
+  return {
+    kind: "user",
+    content: last.content,
+    history,
+    inputCount,
+    historyFingerprint: fingerprint(history),
+    inputFingerprint: fingerprint(conversation),
+  };
+}
+
+function transcriptText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => {
+      const record = asRecord(block);
+      if (!record) return "";
+      if (typeof record.text === "string") return record.text;
+      return record.type === "image_url" ? "[image]" : `[${String(record.type)}]`;
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+/**
+ * Render earlier turns as plain text so a fresh ACP session (new conversation,
+ * restart without a persisted session, or edited history) starts with the
+ * caller's context. Earlier images are represented by a placeholder.
+ */
+export function renderAgyAcpTranscript(history: JsonRecord[]): string {
+  const parts: string[] = [];
+  for (const message of history) {
+    if (message.role === "user") {
+      parts.push(`User:\n${transcriptText(message.content)}`);
+    } else if (message.role === "assistant") {
+      const lines = [transcriptText(message.content)];
+      for (const call of Array.isArray(message.tool_calls) ? message.tool_calls : []) {
+        const fn = asRecord(asRecord(call)?.function);
+        if (fn) lines.push(`[called tool ${String(fn.name)}(${String(fn.arguments ?? "")})]`);
+      }
+      parts.push(`Assistant:\n${lines.filter(Boolean).join("\n")}`);
+    } else if (message.role === "tool") {
+      parts.push(
+        `Tool result (${String(message.tool_call_id ?? "")}):\n${transcriptText(message.content)}`
+      );
+    }
+  }
+  return parts.join("\n\n");
 }

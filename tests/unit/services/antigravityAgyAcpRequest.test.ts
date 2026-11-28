@@ -198,3 +198,108 @@ test("rejects unsupported user content blocks instead of dropping them", () => {
     }
   );
 });
+
+test("rejects tool choices that agy cannot enforce", () => {
+  expectUnsupported({ messages: [], tool_choice: "required" }, "tool_choice");
+  expectUnsupported(
+    { messages: [], tool_choice: { type: "function", function: { name: "get_weather" } } },
+    "tool_choice"
+  );
+});
+
+test("accepts auto and none tool choices", () => {
+  assert.equal(validateAgyAcpChatRequest({ messages: [], tool_choice: "auto" }).toolChoice, "auto");
+  assert.equal(validateAgyAcpChatRequest({ messages: [], tool_choice: "none" }).toolChoice, "none");
+  assert.equal(validateAgyAcpChatRequest({ messages: [] }).toolChoice, "auto");
+});
+
+const { planAgyAcpTurn, renderAgyAcpTranscript } =
+  await import("../../../open-sse/services/antigravityAgyAcpRequest.ts");
+
+test("plans a new user turn from the trailing user message", () => {
+  const plan = planAgyAcpTurn([
+    { role: "system", content: "policy" },
+    { role: "user", content: "first" },
+    { role: "assistant", content: "reply" },
+    { role: "user", content: [{ type: "text", text: "second" }] },
+  ]);
+  assert.equal(plan.kind, "user");
+  assert.deepEqual(plan.kind === "user" && plan.content, [{ type: "text", text: "second" }]);
+  assert.equal(plan.history.length, 2);
+  assert.equal(plan.inputCount, 2);
+});
+
+test("plans a tool-result continuation from trailing tool messages", () => {
+  const plan = planAgyAcpTurn([
+    { role: "user", content: "weather and calendar?" },
+    {
+      role: "assistant",
+      content: null,
+      tool_calls: [
+        { id: "call_1", type: "function", function: { name: "a", arguments: "{}" } },
+        { id: "call_2", type: "function", function: { name: "b", arguments: "{}" } },
+      ],
+    },
+    { role: "tool", tool_call_id: "call_2", content: "B" },
+    { role: "tool", tool_call_id: "call_1", content: [{ type: "text", text: "A" }] },
+  ]);
+  assert.deepEqual(plan, {
+    kind: "tool_results",
+    results: [
+      { toolCallId: "call_2", content: "B" },
+      { toolCallId: "call_1", content: "A" },
+    ],
+    inputCount: 1,
+    inputFingerprint: plan.inputFingerprint,
+  });
+});
+
+test("fingerprints only caller-authored input so re-serialized assistant text does not diverge", () => {
+  const a = planAgyAcpTurn([
+    { role: "user", content: "first" },
+    { role: "assistant", content: "reply" },
+    { role: "user", content: "second" },
+  ]);
+  const b = planAgyAcpTurn([
+    { role: "user", content: "first" },
+    { role: "assistant", content: "Reply (reformatted by client)" },
+    { role: "user", content: "second" },
+  ]);
+  const edited = planAgyAcpTurn([
+    { role: "user", content: "FIRST (edited)" },
+    { role: "assistant", content: "reply" },
+    { role: "user", content: "second" },
+  ]);
+  assert.equal(a.historyFingerprint, b.historyFingerprint);
+  assert.notEqual(a.historyFingerprint, edited.historyFingerprint);
+});
+
+test("rejects a conversation that does not end in user input or tool results", () => {
+  assert.throws(
+    () =>
+      planAgyAcpTurn([
+        { role: "user", content: "x" },
+        { role: "assistant", content: "y" },
+      ]),
+    (error: unknown) =>
+      error instanceof AgyAcpBridgeError && error.code === "agy_acp_invalid_conversation"
+  );
+});
+
+test("renders prior history as a labelled transcript for seeding a fresh session", () => {
+  const text = renderAgyAcpTranscript([
+    { role: "user", content: "first" },
+    {
+      role: "assistant",
+      content: "calling",
+      tool_calls: [{ id: "c1", type: "function", function: { name: "a", arguments: '{"x":1}' } }],
+    },
+    { role: "tool", tool_call_id: "c1", content: "result" },
+    { role: "assistant", content: "done" },
+  ]);
+  assert.match(text, /User:\nfirst/);
+  assert.match(text, /Assistant:\ncalling/);
+  assert.match(text, /a\(\{"x":1\}\)/);
+  assert.match(text, /Tool result \(c1\):\nresult/);
+  assert.match(text, /Assistant:\ndone/);
+});
