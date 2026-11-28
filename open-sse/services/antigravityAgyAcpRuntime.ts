@@ -21,6 +21,7 @@ import {
   AgyAcpSupervisor,
   type AgyAcpSupervisorOptions,
 } from "./antigravityAgyAcpSupervisor.ts";
+import { agyAcpBrokerCatalog, buildAgyAcpBatchTool } from "./antigravityAgyAcpTools.ts";
 import { AgyAcpTurn, type AgyAcpTurnEvent } from "./antigravityAgyAcpTurn.ts";
 
 type JsonRecord = Record<string, unknown>;
@@ -40,6 +41,8 @@ export type AgyAcpRuntimeOptions = AgyAcpSupervisorOptions & {
 
 type ConversationSide = {
   binding: AgyAcpBrokerBinding;
+  /** Serialized session tool catalog: agy caches MCP tools per session. */
+  catalogKey: string | null;
   inputFingerprint: string | null;
   systemPromptAppend: string | null;
   modelId: string | null;
@@ -165,15 +168,26 @@ export class AgyAcpConnectionRuntime {
       this.markIdle(input.scope);
     }
 
+    const catalog = agyAcpBrokerCatalog(
+      buildAgyAcpBatchTool(input.body.tools, {
+        parallelToolCalls: validated.parallelToolCalls,
+        toolChoice: validated.toolChoice,
+      })
+    );
+    const catalogKey = JSON.stringify(catalog);
     const existing = this.registry.get(input.scope);
     const reuse =
       !!existing &&
       side.inputFingerprint === plan.historyFingerprint &&
-      side.systemPromptAppend === validated.systemPromptAppend;
+      side.systemPromptAppend === validated.systemPromptAppend &&
+      side.catalogKey === catalogKey;
     if (!reuse && existing) {
       this.registry.delete(input.scope);
       side.modelId = null;
     }
+    // Before session/new or session/load: agy lists the MCP tools exactly then.
+    side.binding.setCatalog(catalog);
+    side.catalogKey = catalogKey;
 
     const conversation = await this.registry.resolve(input.scope, {
       mcpServers: [side.binding.mcpServer],
@@ -286,6 +300,7 @@ export class AgyAcpConnectionRuntime {
       this.evictIdle();
       side = {
         binding: this.broker.bind(),
+        catalogKey: null,
         inputFingerprint: null,
         systemPromptAppend: null,
         modelId: null,

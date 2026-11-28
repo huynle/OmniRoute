@@ -74,8 +74,10 @@ test("serves the current turn tool catalog and forwards calls through the MCP sh
   const broker = await startBroker();
   const binding = broker.bind();
   const calls: unknown[] = [];
+  binding.setCatalog([
+    { name: "submit_tool_batch", description: "batch", inputSchema: { type: "object" } },
+  ]);
   binding.setTurn({
-    tools: [{ name: "submit_tool_batch", description: "batch", inputSchema: { type: "object" } }],
     onCall: async (name, args) => {
       calls.push({ name, args });
       return { text: "batch-result", isError: false };
@@ -110,6 +112,24 @@ test("serves the current turn tool catalog and forwards calls through the MCP sh
   }
 });
 
+test("serves the session catalog even before a turn starts, as agy lists tools at session creation", async () => {
+  const broker = await startBroker();
+  const binding = broker.bind();
+  binding.setCatalog([{ name: "submit_tool_batch", inputSchema: { type: "object" } }]);
+  const shim = launchShim(binding.mcpServer);
+  try {
+    const listed = await shim.request("tools/list");
+    assert.deepEqual(
+      ((listed.result as JsonRecord).tools as JsonRecord[]).map((tool) => tool.name),
+      ["submit_tool_batch"]
+    );
+    const called = await shim.request("tools/call", { name: "submit_tool_batch", arguments: {} });
+    assert.equal((called.result as JsonRecord).isError, true, "no live turn: refuse the call");
+  } finally {
+    shim.close();
+  }
+});
+
 test("returns an empty catalog and refuses calls without an active turn", async () => {
   const broker = await startBroker();
   const binding = broker.bind();
@@ -127,8 +147,8 @@ test("returns an empty catalog and refuses calls without an active turn", async 
 test("rejects unknown capability tokens and revoked bindings", async () => {
   const broker = await startBroker();
   const binding = broker.bind();
+  binding.setCatalog([{ name: "submit_tool_batch", inputSchema: { type: "object" } }]);
   binding.setTurn({
-    tools: [{ name: "submit_tool_batch", inputSchema: { type: "object" } }],
     onCall: async () => ({ text: "must-not-run", isError: false }),
   });
 
@@ -146,8 +166,8 @@ test("rejects unknown capability tokens and revoked bindings", async () => {
 test("reports call handler failures as MCP tool errors without leaking details", async () => {
   const broker = await startBroker();
   const binding = broker.bind();
+  binding.setCatalog([{ name: "submit_tool_batch", inputSchema: { type: "object" } }]);
   binding.setTurn({
-    tools: [{ name: "submit_tool_batch", inputSchema: { type: "object" } }],
     onCall: async () => {
       throw new Error("secret /Users/alice/private detail");
     },

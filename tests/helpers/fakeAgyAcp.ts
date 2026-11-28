@@ -35,6 +35,24 @@ const pendingPrompts = new Map();
 let pendingPermission = null;
 let authenticated = false;
 const sessionMcp = new Map();
+
+// Official agy connects session MCP servers and lists their tools once, when the
+// session is created or loaded, then reuses that listing for every prompt.
+async function connectSessionMcp(sessionId, servers) {
+  const previous = sessionMcp.get(sessionId);
+  if (previous && previous.client) previous.client.close();
+  const server = servers[0];
+  if (!server) {
+    sessionMcp.set(sessionId, { client: null, tools: [] });
+    return;
+  }
+  const client = startMcp(server);
+  await client.request("initialize", { protocolVersion: "2025-06-18", capabilities: {} });
+  const listed = await client.request("tools/list");
+  const tools = (listed.result && listed.result.tools) || [];
+  log("mcp-tools.jsonl", { sessionId, tools });
+  sessionMcp.set(sessionId, { client, tools });
+}
 const permissionWaiters = new Map();
 let permissionSequence = 0;
 
@@ -110,13 +128,14 @@ const textUpdate = (sessionId, text) =>
 
 async function runToolPrompt(message, params) {
   const sessionId = params.sessionId;
-  const server = (sessionMcp.get(sessionId) || [])[0];
+  const session = sessionMcp.get(sessionId) || { client: null, tools: [] };
   const plan = JSON.parse(fs.readFileSync(path.join(appDataDir, "tool-plan.json"), "utf8"));
-  const mcp = startMcp(server);
-  try {
-    await mcp.request("initialize", { protocolVersion: "2025-06-18", capabilities: {} });
-    const listed = await mcp.request("tools/list");
-    log("mcp-tools.jsonl", listed.result);
+  const mcp = session.client;
+  if (!mcp || !session.tools.some((tool) => tool.name === "submit_tool_batch")) {
+    textUpdate(sessionId, "no client tools were listed for this session");
+    return send({ id: message.id, result: { stopReason: "end_turn" } });
+  }
+  {
     textUpdate(sessionId, "Let me check. ");
     const outcome = await askPermission(sessionId, plan);
     if (outcome.outcome !== "selected" || outcome.optionId !== "allow") {
@@ -130,8 +149,6 @@ async function runToolPrompt(message, params) {
       id: message.id,
       result: { stopReason: "end_turn", usage: { inputTokens: 9, outputTokens: 4, totalTokens: 13 } },
     });
-  } finally {
-    mcp.close();
   }
 }
 
@@ -215,8 +232,8 @@ function handle(message) {
       });
     }
     sessionSequence += 1;
-    sessionMcp.set("session-" + sessionSequence, params.mcpServers || []);
-    return send({
+    return void connectSessionMcp("session-" + sessionSequence, params.mcpServers || []).then(() =>
+      send({
       id: message.id,
       result: {
         sessionId: "session-" + sessionSequence,
@@ -231,11 +248,10 @@ function handle(message) {
           ],
         },
       },
-    });
+    }));
   }
   if (message.method === "session/load") {
-    sessionMcp.set(params.sessionId, params.mcpServers || []);
-    return send({
+    return void connectSessionMcp(params.sessionId, params.mcpServers || []).then(() => send({
       id: message.id,
       result: {
         sessionId: params.sessionId,
@@ -250,7 +266,7 @@ function handle(message) {
           ],
         },
       },
-    });
+    }));
   }
   if (message.method === "session/set_model") {
     return send({ id: message.id, result: {} });

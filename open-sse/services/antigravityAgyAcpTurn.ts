@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 
-import type { AgyAcpBrokerBinding, AgyAcpBrokerCallResult } from "./antigravityAgyAcpBroker.ts";
+import { logger } from "../utils/logger.ts";
+
+import type {
+  AgyAcpBrokerBinding,
+  AgyAcpBrokerCallResult,
+  AgyAcpBrokerTool,
+} from "./antigravityAgyAcpBroker.ts";
 import {
   AgyAcpBridgeError,
   type AgyAcpPermissionHandler,
@@ -8,6 +14,7 @@ import {
 } from "./antigravityAgyAcpSupervisor.ts";
 import {
   AgyAcpToolContinuation,
+  agyAcpBrokerCatalog,
   buildAgyAcpBatchTool,
   validateAgyAcpBatchCalls,
   type AgyAcpOpenAiToolCall,
@@ -55,6 +62,8 @@ export type AgyAcpTurnOptions = {
   promptTimeoutMs?: number;
   maxInvalidBatches?: number;
 };
+
+const log = logger("AGY_ACP");
 
 const DEFAULT_TOOL_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_PROMPT_TIMEOUT_MS = 60 * 60_000;
@@ -114,6 +123,11 @@ export class AgyAcpTurn {
     return this.phase;
   }
 
+  /** The broker catalog this turn expects the session to expose (empty when no tools). */
+  get exposedTools(): AgyAcpBrokerTool[] {
+    return agyAcpBrokerCatalog(this.batchTool);
+  }
+
   get pendingToolCallIds(): string[] {
     return this.continuation ? this.continuation.openAiToolCalls.map((call) => call.id) : [];
   }
@@ -122,15 +136,6 @@ export class AgyAcpTurn {
     if (this.phase !== "created") return;
     this.phase = "running";
     this.options.binding.setTurn({
-      tools: this.batchTool
-        ? [
-            {
-              name: this.batchTool.name,
-              description: this.batchTool.description,
-              inputSchema: this.batchTool.inputSchema,
-            },
-          ]
-        : [],
       onCall: (name, args) => this.onBatchCall(name, args),
     });
     this.options.supervisor
@@ -138,7 +143,15 @@ export class AgyAcpTurn {
         signal: this.abort.signal,
         timeoutMs: this.options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS,
         onUpdate: (update) => this.onUpdate(update),
-        onPermission: (toolCall) => this.isOwnBatch(toolCall.rawInput),
+        onPermission: (toolCall) => {
+          const approved = this.isOwnBatch(toolCall.rawInput);
+          // Metadata only: tool arguments may carry user data.
+          log.debug(`permission ${approved ? "approved" : "denied"}`, {
+            title: toolCall.title,
+            kind: toolCall.kind,
+          });
+          return approved;
+        },
       })
       .then(
         (result) => {
@@ -318,6 +331,14 @@ export class AgyAcpTurn {
 
   private onUpdate(update: JsonRecord): void {
     const kind = update.sessionUpdate;
+    if (kind === "tool_call" || kind === "tool_call_update") {
+      log.debug(`agy ${String(kind)}`, {
+        title: update.title,
+        kind: update.kind,
+        status: update.status,
+      });
+      return;
+    }
     const content = asRecord(update.content);
     const text = content.type === "text" && typeof content.text === "string" ? content.text : "";
     if (!text) return;

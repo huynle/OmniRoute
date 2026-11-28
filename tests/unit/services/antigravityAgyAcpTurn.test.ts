@@ -52,6 +52,7 @@ function harness(script: Script, extra: Partial<Record<string, unknown>> = {}) {
   let cleared = 0;
   const binding: AgyAcpBrokerBinding = {
     mcpServer: {},
+    setCatalog: () => {},
     setTurn: (turn) => {
       brokerTurn = turn;
     },
@@ -338,17 +339,18 @@ test("expires an abandoned tool continuation and cancels the turn", async () => 
 });
 
 test("exposes no broker tools when tool choice is none", async () => {
-  let listed: unknown = null;
-  const { turn } = harness(
-    async ({ broker }) => {
-      listed = broker().tools;
-      return { stopReason: "end_turn", usage: null };
-    },
-    { toolChoice: "none" }
+  const { turn } = harness(async () => ({ stopReason: "end_turn", usage: null }), {
+    toolChoice: "none",
+  });
+  assert.deepEqual(turn.exposedTools, []);
+});
+
+test("exposes exactly the generated batch tool for the session catalog", () => {
+  const { turn } = harness(async () => ({ stopReason: "end_turn", usage: null }));
+  assert.deepEqual(
+    turn.exposedTools.map((tool) => tool.name),
+    ["submit_tool_batch"]
   );
-  turn.start();
-  await collect(turn);
-  assert.deepEqual(listed, []);
 });
 
 test("releases the leg when a consumer stops right after a terminal event", async () => {

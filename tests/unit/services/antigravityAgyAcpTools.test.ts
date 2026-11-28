@@ -299,3 +299,34 @@ test("expires an abandoned tool continuation", async () => {
     return true;
   });
 });
+
+test("tolerates the toolSummary field official agy injects into tool arguments", () => {
+  // Observed live (agy 1.5.18): rawInput {"city":"Austin","toolSummary":"Get Austin weather"}.
+  const calls = validateAgyAcpBatchCalls(
+    {
+      toolSummary: "Weather and calendar",
+      calls: [{ name: "get_weather", arguments: { city: "Austin" } }],
+    },
+    tools,
+    true
+  );
+  assert.deepEqual(calls, [{ name: "get_weather", arguments: { city: "Austin" } }]);
+});
+
+test("never forwards agy's toolSummary to the client tool arguments", () => {
+  const calls = validateAgyAcpBatchCalls(
+    {
+      calls: [{ name: "get_weather", arguments: { city: "Austin", toolSummary: "x" } }],
+    },
+    tools,
+    true
+  );
+  assert.deepEqual(calls[0].arguments, { city: "Austin" });
+});
+
+test("describes the batch tool in terms of the client's own tool names", () => {
+  const batch = buildAgyAcpBatchTool(tools, { parallelToolCalls: true, toolChoice: "auto" });
+  assert.match(batch?.description ?? "", /get_weather/);
+  assert.match(batch?.description ?? "", /get_calendar/);
+  assert.match(batch?.description ?? "", /Get weather for a city\./);
+});
