@@ -62,6 +62,11 @@ function launchShim(server: JsonRecord) {
   };
 }
 
+test("registers the MCP server under a neutral name (agy shows it to Google as mcp_<name>_<tool>)", async () => {
+  const broker = await startBroker();
+  assert.equal(broker.bind().mcpServer.name, "tools");
+});
+
 test("creates an owner-only socket in a private directory", async () => {
   const broker = await startBroker();
   const socketPath = broker.socketPath;
