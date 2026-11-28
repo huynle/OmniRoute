@@ -25,7 +25,7 @@ test("maps ACP usage onto OpenAI usage without double-counting thought tokens", 
   // Real agy 1.5.18 receipt shape: thoughtTokens are part of outputTokens.
   assert.deepEqual(
     mapAgyAcpUsage({
-      inputTokens: 10,
+      inputTokens: 8,
       outputTokens: 7,
       thoughtTokens: 3,
       cachedReadTokens: 2,
@@ -210,4 +210,24 @@ test("stops consuming turn events when the stream consumer cancels", async () =>
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(finalized, true);
   assert.equal(cancelled, 1);
+});
+
+test("folds agy's separately reported cached tokens into OpenAI prompt_tokens", () => {
+  // Live agy 1.5.18 receipt: total = input + cachedRead + output (input excludes cache).
+  assert.deepEqual(
+    mapAgyAcpUsage({
+      inputTokens: 13731,
+      outputTokens: 115,
+      cachedReadTokens: 9450,
+      cachedWriteTokens: 0,
+      thoughtTokens: 0,
+      totalTokens: 23296,
+    }),
+    {
+      prompt_tokens: 23181,
+      completion_tokens: 115,
+      total_tokens: 23296,
+      prompt_tokens_details: { cached_tokens: 9450 },
+    }
+  );
 });
