@@ -369,3 +369,153 @@ test("releases the leg when a consumer stops right after a terminal event", asyn
   const second = await collect(turn);
   assert.equal((second.at(-1) as { type: string }).type, "done");
 });
+
+// --- Upstream quota: agy retries 429s silently, reporting them only in its log ---
+
+type Retry = { chain: string; attempt: number; httpStatus: number; reason: string };
+
+function quotaHarness(script: Script, extra: Partial<Record<string, unknown>> = {}) {
+  const listeners = new Set<(retry: Retry) => void>();
+  const base = harness(script, extra);
+  // Rebuild the turn with a driver that can broadcast agy's retry signals.
+  const supervisor = {
+    ...base.supervisor,
+    onUpstreamRetry: (listener: (retry: Retry) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  const turn = new AgyAcpTurn({
+    supervisor,
+    binding: {
+      mcpServer: {},
+      setCatalog: () => {},
+      setTurn: () => {},
+      clearTurn: () => {},
+      revoke: () => {},
+    },
+    sessionId: "s-1",
+    prompt: [{ type: "text", text: "hi" }],
+    parallelToolCalls: true,
+    ...extra,
+  });
+  const retry = (chain: string, attempt: number, httpStatus = 429) => {
+    for (const listener of [...listeners]) {
+      listener({ chain, attempt, httpStatus, reason: "ResourceExhausted" });
+    }
+  };
+  return { turn, retry, listeners };
+}
+
+/** A prompt that stays silent until cancelled, like agy while it retries a 429. */
+function silentUntilCancelled(seen: { aborted?: boolean }): Script {
+  return ({ options }) =>
+    new Promise((resolve) => {
+      options.signal?.addEventListener("abort", () => {
+        seen.aborted = true;
+        resolve({ stopReason: "cancelled", usage: null });
+      });
+    });
+}
+
+test("fails fast with a 429 when agy retries a quota error twice on a silent turn", async () => {
+  const seen: { aborted?: boolean } = {};
+  const { turn, retry, listeners } = quotaHarness(silentUntilCancelled(seen));
+  turn.start();
+  const events = collect(turn);
+  retry("17366", 1);
+  retry("17366", 2);
+  const [event] = await events;
+  assert.equal(event.type, "error");
+  const error = event.error as InstanceType<typeof AgyAcpBridgeError>;
+  assert.equal(error.code, "agy_acp_quota_exhausted");
+  assert.equal(error.status, 429);
+  assert.match(error.detail ?? "", /HTTP 429 ResourceExhausted, attempt 2/);
+  assert.equal(seen.aborted, true, "agy's run must be cancelled so it stops retrying");
+  assert.equal(turn.state, "failed");
+  assert.equal(listeners.size, 0, "the turn stops listening once it ends");
+});
+
+test("a single 429 that agy recovers from does not fail the turn", async () => {
+  let release: () => void = () => {};
+  const { turn, retry } = quotaHarness(
+    ({ text }) =>
+      new Promise((resolve) => {
+        release = () => {
+          text("OK");
+          resolve({ stopReason: "end_turn", usage: null });
+        };
+      })
+  );
+  turn.start();
+  const events = collect(turn);
+  retry("17366", 1);
+  release();
+  assert.deepEqual(
+    (await events).map((e) => e.type),
+    ["text", "done"]
+  );
+});
+
+test("model output between retries means the chain belongs to another conversation", async () => {
+  let release: () => void = () => {};
+  let think: () => void = () => {};
+  const { turn, retry } = quotaHarness(
+    ({ thought }) =>
+      new Promise((resolve) => {
+        think = () => thought("working");
+        release = () => resolve({ stopReason: "end_turn", usage: null });
+      })
+  );
+  turn.start();
+  const events = collect(turn);
+  retry("900", 1);
+  think();
+  retry("900", 2);
+  retry("900", 3);
+  release();
+  assert.deepEqual(
+    (await events).map((e) => e.type),
+    ["reasoning", "done"]
+  );
+});
+
+test("ignores a retry chain that started before the turn, and non-quota retries", async () => {
+  let release: () => void = () => {};
+  const { turn, retry } = quotaHarness(
+    () =>
+      new Promise((resolve) => {
+        release = () => resolve({ stopReason: "end_turn", usage: null });
+      })
+  );
+  turn.start();
+  const events = collect(turn);
+  retry("old", 4);
+  retry("old", 5);
+  retry("capacity", 1, 503);
+  retry("capacity", 2, 503);
+  release();
+  assert.deepEqual(
+    (await events).map((e) => e.type),
+    ["done"]
+  );
+});
+
+test("a turn waiting on client tools ignores retry signals", async () => {
+  const { turn, retry } = quotaHarness(async ({ options }) => {
+    await new Promise((resolve) => options.signal?.addEventListener("abort", resolve));
+    return { stopReason: "cancelled", usage: null };
+  });
+  // Drivers without onUpstreamRetry (older supervisors, other tests) keep working.
+  const plain = harness(async () => ({ stopReason: "end_turn", usage: null }));
+  plain.turn.start();
+  assert.deepEqual(
+    (await collect(plain.turn)).map((e) => e.type),
+    ["done"]
+  );
+  turn.start();
+  turn.cancel();
+  retry("17366", 1);
+  retry("17366", 2);
+  assert.equal(turn.state, "failed");
+});

@@ -7,6 +7,7 @@ import type {
   AgyAcpBrokerCallResult,
   AgyAcpBrokerTool,
 } from "./antigravityAgyAcpBroker.ts";
+import type { AgyAcpUpstreamRetry } from "./antigravityAgyAcpLog.ts";
 import {
   AgyAcpBridgeError,
   type AgyAcpPermissionHandler,
@@ -45,6 +46,8 @@ export interface AgyAcpTurnDriver {
       timeoutMs?: number;
     }
   ): Promise<AgyAcpPromptResult>;
+  /** agy's silent model-call retries, parsed from its log; returns an unsubscribe. */
+  onUpstreamRetry?(listener: (retry: AgyAcpUpstreamRetry) => void): () => void;
 }
 
 export type AgyAcpTurnOptions = {
@@ -68,6 +71,11 @@ const log = logger("AGY_ACP");
 const DEFAULT_TOOL_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_PROMPT_TIMEOUT_MS = 60 * 60_000;
 const DEFAULT_MAX_INVALID_BATCHES = 3;
+/**
+ * Consecutive failed attempts of one 429 retry chain that end a silent turn. agy's 2nd attempt
+ * fails ~5 s in; letting it run means ~2 minutes of silence before a vague stall (2026-11-28).
+ */
+const QUOTA_FAILED_ATTEMPTS = 2;
 
 function asRecord(value: unknown): JsonRecord {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
@@ -110,6 +118,9 @@ export class AgyAcpTurn {
   private failure: AgyAcpBridgeError | null = null;
   private invalidBatches = 0;
   private legActive = false;
+  /** 429 retry chains first seen (attempt 1) while this turn was running with no model output. */
+  private readonly quotaChains = new Set<string>();
+  private stopRetryWatch: (() => void) | null = null;
   private readonly batchTool;
 
   constructor(private readonly options: AgyAcpTurnOptions) {
@@ -135,6 +146,8 @@ export class AgyAcpTurn {
   start(): void {
     if (this.phase !== "created") return;
     this.phase = "running";
+    this.stopRetryWatch =
+      this.options.supervisor.onUpstreamRetry?.((retry) => this.onUpstreamRetry(retry)) ?? null;
     this.options.binding.setTurn({
       onCall: (name, args) => this.onBatchCall(name, args),
     });
@@ -244,6 +257,7 @@ export class AgyAcpTurn {
       );
     }
     this.phase = "running";
+    this.quotaChains.clear();
     for (const result of results) {
       continuation.acceptResult(result.toolCallId, result.content, this.continuationGeneration);
     }
@@ -329,8 +343,38 @@ export class AgyAcpTurn {
     }
   }
 
+  /**
+   * Retry lines carry no session id, so a chain is attributed to every running turn that has
+   * produced no model output since the chain's first attempt. Output from a turn proves that
+   * turn is not the one stuck retrying, and clears its candidates.
+   */
+  private onUpstreamRetry(retry: AgyAcpUpstreamRetry): void {
+    if (this.phase !== "running" || retry.httpStatus !== 429) return;
+    if (retry.attempt === 1) {
+      this.quotaChains.add(retry.chain);
+      return;
+    }
+    if (retry.attempt < QUOTA_FAILED_ATTEMPTS || !this.quotaChains.has(retry.chain)) return;
+    const error = new AgyAcpBridgeError(
+      "Antigravity quota is exhausted for this account and model; try again later",
+      "agy_acp_quota_exhausted",
+      429
+    );
+    error.detail = `HTTP ${retry.httpStatus} ${retry.reason}, attempt ${retry.attempt}`;
+    log.warn("agy is retrying an upstream quota error; failing the turn", { detail: error.detail });
+    this.fail(error);
+  }
+
   private onUpdate(update: JsonRecord): void {
     const kind = update.sessionUpdate;
+    if (
+      kind === "agent_message_chunk" ||
+      kind === "agent_thought_chunk" ||
+      kind === "tool_call" ||
+      kind === "tool_call_update"
+    ) {
+      this.quotaChains.clear();
+    }
     if (kind === "tool_call" || kind === "tool_call_update") {
       log.debug(`agy ${String(kind)}`, {
         title: update.title,
@@ -357,6 +401,9 @@ export class AgyAcpTurn {
   }
 
   private finish(): void {
+    this.stopRetryWatch?.();
+    this.stopRetryWatch = null;
+    this.quotaChains.clear();
     this.options.binding.clearTurn();
   }
 

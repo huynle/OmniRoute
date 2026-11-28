@@ -26,6 +26,7 @@ test("every agy ACP error code emitted by the bridge is registered as local", ()
 test("an agy ACP failure never cools the connection, trips the breaker, or fails over", () => {
   for (const [status, code] of [
     [424, "agy_acp_rpc_error"],
+    [429, "agy_acp_quota_exhausted"],
     [424, "agy_acp_login_required"],
     [409, "agy_acp_continuation_lost"],
     [422, "agy_acp_unsupported_parameter"],

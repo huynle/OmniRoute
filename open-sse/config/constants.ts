@@ -276,6 +276,7 @@ export const AGY_ACP_ERROR_CODES: readonly string[] = [
   "agy_acp_process_exited",
   "agy_acp_process_unavailable",
   "agy_acp_remote_image_unsupported",
+  "agy_acp_quota_exhausted",
   "agy_acp_rpc_error",
   "agy_acp_spawn_failed",
   "agy_acp_startup_timeout",

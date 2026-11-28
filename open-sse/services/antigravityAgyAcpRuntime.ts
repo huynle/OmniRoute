@@ -37,6 +37,7 @@ export type AgyAcpChatInput = {
 export type AgyAcpRuntimeOptions = AgyAcpSupervisorOptions & {
   toolTimeoutMs?: number;
   maxConversations?: number;
+  streamHeaderHoldMs?: number;
 };
 
 type ConversationSide = {
@@ -51,6 +52,8 @@ type ConversationSide = {
 };
 
 const DEFAULT_MAX_CONVERSATIONS = 256;
+/** Longest a stream waits for its first event before sending 200 headers (see respondStream). */
+const STREAM_HEADER_HOLD_MS = 15_000;
 
 /**
  * Local agy runtime failures (missing binary, crash, timeout, login) are
@@ -253,16 +256,7 @@ export class AgyAcpConnectionRuntime {
       created: Math.floor(Date.now() / 1000),
     };
     const events = this.trackLeg(turn, input.scope, input.signal);
-    if (input.stream) {
-      return new Response(streamAgyAcpCompletion(events, meta, { onCancel: () => turn.cancel() }), {
-        status: 200,
-        headers: {
-          "Content-Type": "text/event-stream",
-          "Cache-Control": "no-cache",
-          Connection: "keep-alive",
-        },
-      });
-    }
+    if (input.stream) return this.respondStream(turn, events, meta);
     return buildAgyAcpCompletion(events, meta).then(
       (completion) =>
         new Response(JSON.stringify(completion), {
@@ -275,6 +269,51 @@ export class AgyAcpConnectionRuntime {
         return agyAcpErrorResponse(bridge);
       }
     );
+  }
+
+  /**
+   * Hold the SSE headers briefly for the leg's first event, so a failure before any output (an
+   * upstream quota 429 fails on agy's 2nd retry, ~5 s in) keeps its real HTTP status instead of
+   * becoming an error frame inside a 200 stream. The hold is bounded: after it, headers go out
+   * as before and chatCore's stream stall detection still covers a stuck agy.
+   */
+  private async respondStream(
+    turn: AgyAcpTurn,
+    events: AsyncGenerator<AgyAcpTurnEvent>,
+    meta: { id: string; model: string; created: number }
+  ): Promise<Response> {
+    const pending = events.next();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const first = await Promise.race([
+      pending,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(
+          () => resolve(null),
+          this.options.streamHeaderHoldMs ?? STREAM_HEADER_HOLD_MS
+        );
+        timer.unref?.();
+      }),
+    ]);
+    clearTimeout(timer);
+    if (first && !first.done && first.value.type === "error") {
+      await events.return(undefined);
+      logBridgeFailure(first.value.error);
+      return agyAcpErrorResponse(first.value.error);
+    }
+    async function* replay(): AsyncGenerator<AgyAcpTurnEvent> {
+      const head = await pending;
+      if (head.done) return;
+      yield head.value;
+      yield* events;
+    }
+    return new Response(streamAgyAcpCompletion(replay(), meta, { onCancel: () => turn.cancel() }), {
+      status: 200,
+      headers: {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      },
+    });
   }
 
   /** Mirror each leg's outcome into the registry's turn phase. */
