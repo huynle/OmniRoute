@@ -254,6 +254,12 @@ export const TRANSITIVE_SPAWN_INFRA_MODULES: Record<string, string> = {
     "worker_threads pool for the in-repo compression worker; fixed script.",
   "open-sse/services/compression/engines/llmlingua/worker.ts":
     "worker_threads Worker for the in-repo LLMLingua ONNX worker; fixed script.",
+  "open-sse/services/antigravityAgyAcpSupervisor.ts":
+    "spawn(OMNIROUTE_AGY_ACP_BINARY, module-constant ACP argv) for opted-in agy-acp Antigravity connections only; " +
+    "the executable comes only from the operator environment (absolute, executable; never a DB/request value), " +
+    "shell:false, allowlisted env (HOME=profile dir, PATH, locale); request content flows only as JSON-RPC over " +
+    "stdin, like geminiLiveTranscribe's ffmpeg. agy runs --sandbox and every tool permission is denied except the " +
+    "bridge's own schema-validated batch.",
 };
 
 const G09_BASELINE =
