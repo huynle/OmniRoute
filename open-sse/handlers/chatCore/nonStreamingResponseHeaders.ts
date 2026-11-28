@@ -11,6 +11,13 @@
 import { OMNIROUTE_RESPONSE_HEADERS } from "@/shared/constants/headers";
 import { attachOmniRouteMetaHeaders as defaultAttachMeta } from "@/domain/omnirouteResponseMeta";
 
+/**
+ * Provider response headers a non-streaming client must still see. Kept to an explicit
+ * allowlist: the agy ACP transport discloses request parameters it accepted but cannot
+ * enforce (e.g. max_tokens), instead of dropping them silently.
+ */
+const FORWARDED_PROVIDER_HEADERS = ["x-agy-acp-ignored-params"] as const;
+
 export function buildNonStreamingResponseHeaders(
   args: {
     provider: string | null | undefined;
@@ -22,6 +29,7 @@ export function buildNonStreamingResponseHeaders(
     compressionResponseMeta?: string | null | undefined;
     comboStrategy?: string | null | undefined;
     fallbackAttempts?: number;
+    providerHeaders?: Headers | null;
   },
   deps: { attachOmniRouteMetaHeaders: typeof defaultAttachMeta; now: () => number } = {
     attachOmniRouteMetaHeaders: defaultAttachMeta,
@@ -45,6 +53,10 @@ export function buildNonStreamingResponseHeaders(
   });
   if (args.compressionResponseMeta) {
     responseHeaders[OMNIROUTE_RESPONSE_HEADERS.compression] = args.compressionResponseMeta;
+  }
+  for (const name of FORWARDED_PROVIDER_HEADERS) {
+    const value = args.providerHeaders?.get(name);
+    if (value) responseHeaders[name] = value;
   }
   return responseHeaders;
 }

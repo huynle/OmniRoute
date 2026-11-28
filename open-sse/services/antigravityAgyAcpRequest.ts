@@ -10,6 +10,8 @@ export type AgyAcpValidatedRequest = {
   systemPromptAppend: string | null;
   toolChoice: "auto" | "none";
   reasoningEffort: string | null;
+  /** Accepted but unenforceable parameters, disclosed to the client in a response header. */
+  ignoredParameters: string[];
 };
 
 export type AgyAcpPromptContent =
@@ -199,10 +201,11 @@ export function validateAgyAcpChatRequest(body: JsonRecord): AgyAcpValidatedRequ
     unsupported("top_logprobs");
   }
   if (isPresent(body.seed)) unsupported("seed");
-  if (isPresent(body.max_tokens)) unsupported("max_tokens");
-  if (isPresent(body.max_completion_tokens)) {
-    unsupported("max_completion_tokens");
-  }
+  // agy has no output-cap control. Anthropic clients always send max_tokens, so a
+  // cap is accepted as an unenforced upper bound and disclosed, never silently.
+  const ignoredParameters = ["max_tokens", "max_completion_tokens"].filter((parameter) =>
+    isPresent(body[parameter])
+  );
 
   if (Array.isArray(body.modalities) && body.modalities.some((modality) => modality === "audio")) {
     unsupported("modalities");
@@ -230,6 +233,7 @@ export function validateAgyAcpChatRequest(body: JsonRecord): AgyAcpValidatedRequ
       typeof body.reasoning_effort === "string" && body.reasoning_effort
         ? body.reasoning_effort.toLowerCase()
         : null,
+    ignoredParameters,
   };
 }
 

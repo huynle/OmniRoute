@@ -339,3 +339,18 @@ test("starts a fresh session when the client's tool catalog changes, since agy c
   assert.doesNotMatch(description(listings[0]), /get_calendar/);
   assert.match(description(listings[1]), /get_calendar/);
 });
+
+test("discloses unenforced token caps in a response header instead of rejecting", async () => {
+  const { runtime } = fixture();
+  for (const stream of [false, true]) {
+    const response = await runtime.chat({
+      scope: { ...scope, conversationId: `caps-${stream}` },
+      model,
+      stream,
+      body: { max_tokens: 64, messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-agy-acp-ignored-params"), "max_tokens");
+    await response.text();
+  }
+});
