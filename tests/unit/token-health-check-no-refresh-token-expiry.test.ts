@@ -111,3 +111,19 @@ test("expiryAcceptsEpochSecondsAndMillis_ConsistentlyWithTheBadge", () => {
     true
   );
 });
+
+test("agyAcpTransportConnection_WithoutAnyOAuthToken_IsNotMarkedExpired", () => {
+  // The official agy ACP transport stores no OmniRoute OAuth token by design.
+  const conn = setupTokenConnection({
+    provider: "antigravity",
+    accessToken: null,
+    tokenExpiresAt: new Date(NOW - HOUR).toISOString(),
+    providerSpecificData: { transport: "agy-acp" },
+  });
+  assert.equal(shouldMarkRefreshCapableExpired(conn, true, NOW), false);
+  // The direct Antigravity path keeps the existing verdict.
+  assert.equal(
+    shouldMarkRefreshCapableExpired({ ...conn, providerSpecificData: {} }, true, NOW),
+    true
+  );
+});

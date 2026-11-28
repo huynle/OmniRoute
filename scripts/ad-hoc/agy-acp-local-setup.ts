@@ -19,7 +19,7 @@ async function main(): Promise<void> {
   if (!dataDir || !path.isAbsolute(dataDir)) {
     throw new Error("Set DATA_DIR to an absolute, isolated directory before running this script");
   }
-  const { createProviderConnection, getProviderConnections } =
+  const { createProviderConnection, getProviderConnections, updateProviderConnection } =
     await import("../../src/lib/db/providers.ts");
   const { getProviderCredentials } = await import("../../src/sse/services/auth.ts");
   const { agyAcpProfileDir } =
@@ -40,6 +40,16 @@ async function main(): Promise<void> {
       providerSpecificData: { transport: "agy-acp" },
     })) as Record<string, unknown>;
   }
+
+  // A server run before the health-sweep exemption may have condemned the row.
+  await updateProviderConnection(String(connection.id), {
+    isActive: true,
+    testStatus: "active",
+    lastError: null,
+    errorCode: null,
+    lastErrorType: null,
+    lastErrorSource: null,
+  });
 
   const selected = (await getProviderCredentials("antigravity")) as Record<string, unknown> | null;
   const connectionId = String(connection.id);

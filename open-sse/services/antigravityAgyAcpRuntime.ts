@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 
+import { logger } from "../utils/logger.ts";
+
 import { AgyAcpToolBroker, type AgyAcpBrokerBinding } from "./antigravityAgyAcpBroker.ts";
 import {
   buildAgyAcpPromptContent,
@@ -74,10 +76,26 @@ function scopeKey(scope: AgyAcpConversationScope): string {
   return JSON.stringify([scope.ownerId, scope.connectionId, scope.conversationId]);
 }
 
+const log = logger("AGY_ACP");
+
+/** Operators need agy's own reason; clients only ever see the fixed bridge message. */
+function logBridgeFailure(error: AgyAcpBridgeError): void {
+  log.warn(`agy ACP request failed: ${error.code}`, error.detail ? { detail: error.detail } : null);
+}
+
 function asBridgeError(error: unknown): AgyAcpBridgeError {
-  return error instanceof AgyAcpBridgeError
-    ? error
-    : new AgyAcpBridgeError("Antigravity ACP request failed", "agy_acp_turn_failed", 502);
+  if (error instanceof AgyAcpBridgeError) return error;
+  const wrapped = new AgyAcpBridgeError(
+    "Antigravity ACP request failed",
+    "agy_acp_turn_failed",
+    502
+  );
+  // Log-only: the original local exception, so operators can see what broke.
+  wrapped.detail =
+    error instanceof Error
+      ? `${error.name}: ${error.message}`.slice(0, 300)
+      : String(error).slice(0, 300);
+  return wrapped;
 }
 
 /** One authenticated agy profile: one supervised child, one broker, many conversations. */
@@ -98,7 +116,9 @@ export class AgyAcpConnectionRuntime {
       const turn = await this.prepareTurn(input);
       return this.respond(turn, input);
     } catch (error) {
-      return agyAcpErrorResponse(asBridgeError(error));
+      const bridge = asBridgeError(error);
+      logBridgeFailure(bridge);
+      return agyAcpErrorResponse(bridge);
     }
   }
 
@@ -227,7 +247,11 @@ export class AgyAcpConnectionRuntime {
           status: 200,
           headers: { "Content-Type": "application/json" },
         }),
-      (error: unknown) => agyAcpErrorResponse(asBridgeError(error))
+      (error: unknown) => {
+        const bridge = asBridgeError(error);
+        logBridgeFailure(bridge);
+        return agyAcpErrorResponse(bridge);
+      }
     );
   }
 

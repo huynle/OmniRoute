@@ -4,6 +4,7 @@
  * re-exported from there, so existing imports keep working.
  */
 import { parseTokenExpiryMs } from "@omniroute/open-sse/utils/tokenExpiry.ts";
+import { isAgyAcpTransport } from "@omniroute/open-sse/services/antigravityAgyAcpTransportFlag.ts";
 
 // The parser lives in the engine (open-sse → src boundary ratchet); re-exported so existing
 // imports from this module keep working.
@@ -68,6 +69,8 @@ export function shouldMarkRefreshCapableExpired(
 ): boolean {
   if (!conn || typeof conn !== "object") return false;
   if (!supportsRefresh) return false;
+  // agy-acp connections hold no OmniRoute OAuth token by design: official agy owns the login.
+  if (isAgyAcpTransport(conn.providerSpecificData)) return false;
   // Cursor access-token-only imports: refresh is optional (deep-control stores one).
   if (conn.provider === "cursor") return false;
   // Never clobber a terminal/specific state, nor the request path's `unavailable` cooldown.

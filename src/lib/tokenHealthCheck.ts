@@ -16,6 +16,7 @@ import {
   updateProviderConnection,
 } from "@/lib/db/providers";
 import { getCachedProviderConnectionById } from "@/lib/db/readCache";
+import { isAgyAcpTransport } from "@omniroute/open-sse/services/antigravityAgyAcpTransportFlag.ts";
 import { getSettings } from "@/lib/db/settings";
 import { resolveGuardedProxyConfig } from "@/lib/tokenHealthCheckProxyGuard";
 import * as tokenRefresh from "@omniroute/open-sse/services/tokenRefresh.ts";
@@ -613,6 +614,10 @@ export async function checkConnection(conn: any) {
 
   const latestConnection = (await getCachedProviderConnectionById(conn.id)) || conn;
   conn = latestConnection;
+
+  // An Antigravity connection on the official agy ACP transport stores no OAuth
+  // token: agy owns its login, so there is nothing to refresh or condemn here.
+  if (isAgyAcpTransport(conn.providerSpecificData)) return;
 
   // Per-provider opt-out of proactive refresh (e.g. Codex/OpenAI cascade
   // providers) — their token stays on the reactive, serialized 401 path while
