@@ -55,6 +55,10 @@ import { buildGeminiTools } from "../translator/helpers/geminiToolsSanitizer.ts"
 import { sanitizeGeminiPartFunctionResponse } from "../translator/request/openai-to-gemini/helpers.ts";
 import { logger } from "../utils/logger.ts";
 import {
+  executeAgyAcpTransport,
+  isAgyAcpTransport,
+} from "../services/antigravityAgyAcpTransport.ts";
+import {
   type AntigravityCollectedStream,
   processAntigravitySSEText,
   flushAntigravitySSEText,
@@ -1411,6 +1415,21 @@ export class AntigravityExecutor extends BaseExecutor {
    * exactly the same single call as before (zero extra upstream requests).
    */
   async execute(input: AntigravityExecuteInput) {
+    // Opt-in official agy ACP transport: agy owns auth and the Google wire, so none of
+    // the direct path's OAuth, credits, project bootstrap or 429 handling applies.
+    if (isAgyAcpTransport(input.credentials?.providerSpecificData)) {
+      return executeAgyAcpTransport({
+        model: input.model,
+        body: input.body,
+        stream: input.stream,
+        signal: input.signal,
+        credentials: input.credentials as { connectionId?: string | null } & Record<
+          string,
+          unknown
+        >,
+        conversation: input.conversation,
+      });
+    }
     // The Cloud Code IDE catalog can omit Gemini 4 coding tiers even when the
     // account offers them in the native app/CLI. Select the CLI transport for
     // Hydrogen only, without mutating the stored account or probing another ID.
