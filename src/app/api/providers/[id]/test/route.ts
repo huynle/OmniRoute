@@ -33,6 +33,7 @@ import {
 import { providerAllowsOptionalApiKey } from "@/shared/constants/providers";
 import { shouldUseApiKeyConnectionTest } from "./webSessionTestDispatch";
 import { testCodexAppServerConnection, makeDiagnosis } from "./codexAppServerHealth";
+import { isAgyAcpTransport } from "@omniroute/open-sse/services/antigravityAgyAcpTransportFlag.ts";
 import { persistConnectionTestHealth } from "./connectionTestHealth";
 import { lockModelIfPerModelQuota } from "@omniroute/open-sse/services/accountFallback.ts";
 import { clearTestedBreakers } from "@/lib/resilience/clearTestedBreakers";
@@ -1011,6 +1012,19 @@ export async function testSingleConnection(
     };
   }
   retirement.assertProviderAvailable(provider);
+
+  // The official agy ACP transport keeps its Google login inside agy, so the OAuth
+  // probes below cannot judge it. Skip as "unsupported" so health state is untouched.
+  if (provider === "antigravity" && isAgyAcpTransport(connection.providerSpecificData)) {
+    const error = "This connection signs in through official agy; OAuth tests do not apply";
+    return {
+      valid: false,
+      skipped: true,
+      error,
+      diagnosis: makeDiagnosis("unsupported", "local", error, "unsupported"),
+      latencyMs: 0,
+    };
+  }
 
   let proxyInfo: any = null;
   try {

@@ -160,6 +160,9 @@ function readSession(result: JsonRecord): AgyAcpSession {
 }
 
 export class AgyAcpBridgeError extends Error {
+  /** Operator-only diagnostics (ACP method, JSON-RPC code, truncated agy text). Never sent to clients. */
+  detail?: string;
+
   constructor(
     message: string,
     readonly code: string,
@@ -482,7 +485,10 @@ export class AgyAcpSupervisor {
     this.pending.delete(id);
     clearTimeout(pending.timer);
     if (message.error) {
-      pending.reject(bridgeError("Antigravity ACP request failed", "agy_acp_rpc_error", 502));
+      const rpc = asRecord(message.error);
+      const error = bridgeError("Antigravity ACP request failed", "agy_acp_rpc_error", 502);
+      error.detail = `${pending.method} code=${String(rpc.code)} ${String(rpc.message ?? "").slice(0, 300)}`;
+      pending.reject(error);
       return;
     }
     pending.resolve(asRecord(message.result));
