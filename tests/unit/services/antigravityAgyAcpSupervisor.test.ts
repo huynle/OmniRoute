@@ -71,10 +71,22 @@ test("initializes official agy ACP with sandboxed profile flags", async () => {
   assert.deepEqual(readFakeAgyLog(profileDir, "spawns.jsonl")[0]?.args, [
     "acp",
     "--stdio",
-    "--disable-telemetry",
     "--sandbox",
     "--include-default-customizations=false",
   ]);
+});
+
+test("does not identify OmniRoute to agy: no clientInfo, and telemetry as official agy", async () => {
+  // Live capture (2026-11-28): agy folds ACP clientInfo into its Google user agent as
+  // host_path=<name>/<version>, and --disable-telemetry adds datacollection_opt_in=false.
+  const { profileDir, supervisor } = fixture();
+  await supervisor.start();
+  const initialize = readFakeAgyLog(profileDir, "frames.jsonl").find(
+    (frame) => frame.method === "initialize"
+  );
+  assert.equal("clientInfo" in ((initialize?.params as Record<string, unknown>) ?? {}), false);
+  const [spawned] = readFakeAgyLog(profileDir, "spawns.jsonl");
+  assert.equal((spawned.args as string[]).includes("--disable-telemetry"), false);
 });
 
 test("creates a session, discovers models, and selects a requested model", async () => {
