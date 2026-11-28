@@ -5,6 +5,7 @@ import {
   buildAgyAcpPromptContent,
   planAgyAcpTurn,
   renderAgyAcpTranscript,
+  resolveAgyAcpModel,
   validateAgyAcpChatRequest,
   type AgyAcpPromptContent,
 } from "./antigravityAgyAcpRequest.ts";
@@ -160,7 +161,11 @@ export class AgyAcpConnectionRuntime {
     });
     side.systemPromptAppend = validated.systemPromptAppend;
 
-    const modelId = this.resolveModel(input.model, conversation.availableModels);
+    const modelId = resolveAgyAcpModel(
+      input.model,
+      validated.reasoningEffort,
+      conversation.availableModels
+    );
     const currentModel = side.modelId ?? conversation.currentModelId;
     if (currentModel !== modelId) {
       await this.supervisor.setModel(conversation.sessionId, modelId);
@@ -249,24 +254,6 @@ export class AgyAcpConnectionRuntime {
       this.registry.transition(scope, phase, "model-running");
       this.registry.transition(scope, "model-running", "idle");
     }
-  }
-
-  private resolveModel(requested: string, available: Array<{ modelId: string; name?: string }>) {
-    const wanted = requested.trim().toLowerCase();
-    const match =
-      available.find((model) => model.modelId === requested) ??
-      available.find(
-        (model) =>
-          model.modelId.toLowerCase() === wanted || model.name?.trim().toLowerCase() === wanted
-      );
-    if (!match) {
-      throw new AgyAcpBridgeError(
-        "The requested model is not available through Antigravity ACP",
-        "agy_acp_model_unavailable",
-        422
-      );
-    }
-    return match.modelId;
   }
 
   private side(key: string): ConversationSide {

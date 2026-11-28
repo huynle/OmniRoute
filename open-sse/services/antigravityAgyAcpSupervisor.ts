@@ -5,6 +5,7 @@ import path from "node:path";
 const ACP_PROTOCOL_VERSION = 1;
 const DEFAULT_STARTUP_TIMEOUT_MS = 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+const AGY_ACP_AUTH_METHOD = "oauth-personal";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -220,8 +221,9 @@ export class AgyAcpSupervisor {
       "--disable-telemetry",
       "--sandbox",
       "--include-default-customizations=false",
-      "--app-data-dir",
-      this.options.profileDir,
+      // No --app-data-dir: official agy rejects absolute values ("must not be
+      // absolute") and resolves it under its Gemini dir in HOME. Isolation comes
+      // from HOME=profileDir in buildChildEnv.
     ];
     const child = spawn(this.options.binaryPath, args, {
       cwd: this.options.cwd,
@@ -263,6 +265,7 @@ export class AgyAcpSupervisor {
         "agy_acp_startup_timeout"
       );
       const handshake = readHandshake(initialized);
+      await this.authenticate(initialized);
       if (this.child !== child) {
         throw bridgeError(
           "Antigravity ACP process exited during startup",
@@ -274,6 +277,35 @@ export class AgyAcpSupervisor {
       return handshake;
     } catch (error) {
       this.stopChild(child);
+      throw error;
+    }
+  }
+
+  /**
+   * Select the official Google login that `agy acp --login` stored for this
+   * profile. Without this, every session fails with "Authentication required".
+   * The browser sign-in itself is an operator action, never done here.
+   */
+  private async authenticate(initialized: JsonRecord): Promise<void> {
+    const methods = (Array.isArray(initialized.authMethods) ? initialized.authMethods : [])
+      .map(asRecord)
+      .map((method) => optionalString(method.id));
+    if (!methods.includes(AGY_ACP_AUTH_METHOD)) return;
+    try {
+      await this.request(
+        "authenticate",
+        { methodId: AGY_ACP_AUTH_METHOD },
+        this.options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS,
+        "agy_acp_startup_timeout"
+      );
+    } catch (error) {
+      if (error instanceof AgyAcpBridgeError && error.code === "agy_acp_rpc_error") {
+        throw bridgeError(
+          "Antigravity ACP needs an operator login for this connection",
+          "agy_acp_login_required",
+          503
+        );
+      }
       throw error;
     }
   }

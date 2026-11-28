@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 
+import { ANTIGRAVITY_MODEL_ALIASES } from "../config/antigravityModelAliases.ts";
 import { AgyAcpBridgeError } from "./antigravityAgyAcpSupervisor.ts";
 
 type JsonRecord = Record<string, unknown>;
@@ -8,6 +9,7 @@ export type AgyAcpValidatedRequest = {
   parallelToolCalls: boolean;
   systemPromptAppend: string | null;
   toolChoice: "auto" | "none";
+  reasoningEffort: string | null;
 };
 
 export type AgyAcpPromptContent =
@@ -224,7 +226,66 @@ export function validateAgyAcpChatRequest(body: JsonRecord): AgyAcpValidatedRequ
     parallelToolCalls: body.parallel_tool_calls !== false,
     systemPromptAppend: readSystemPromptAppend(body),
     toolChoice: body.tool_choice === "none" ? "none" : "auto",
+    reasoningEffort:
+      typeof body.reasoning_effort === "string" && body.reasoning_effort
+        ? body.reasoning_effort.toLowerCase()
+        : null,
   };
+}
+
+/** Thought tiers agy encodes as a model-id suffix (`agy --effort` levels). */
+const AGY_EFFORT_TIERS = ["low", "medium", "high", "xhigh", "max"] as const;
+
+function modelUnavailable(): never {
+  throw new AgyAcpBridgeError(
+    "The requested model is not available through Antigravity ACP",
+    "agy_acp_model_unavailable",
+    422
+  );
+}
+
+/**
+ * Map an OmniRoute Antigravity model id (+ optional reasoning_effort) onto one
+ * id from the session's live agy catalog. agy serves reasoning tiers as
+ * separate tier-suffixed ids (`gemini-4-neon-high`), so effort selects the
+ * variant; an effort the model cannot honour is rejected, never ignored.
+ */
+export function resolveAgyAcpModel(
+  requested: string,
+  reasoningEffort: string | null,
+  available: Array<{ modelId: string }>
+): string {
+  const ids = new Map(available.map((model) => [model.modelId.toLowerCase(), model.modelId]));
+  const wanted = (requested.includes("/") ? requested.split("/").pop()! : requested)
+    .trim()
+    .toLowerCase();
+  const tierOf = (id: string) => AGY_EFFORT_TIERS.find((tier) => id.endsWith(`-${tier}`)) ?? null;
+  if (reasoningEffort && !(AGY_EFFORT_TIERS as readonly string[]).includes(reasoningEffort)) {
+    unsupported("reasoning_effort");
+  }
+
+  const exact = ids.get(wanted);
+  if (exact) {
+    const tier = tierOf(wanted);
+    if (reasoningEffort && reasoningEffort !== tier) unsupported("reasoning_effort");
+    return exact;
+  }
+  if (reasoningEffort) {
+    const variant = ids.get(`${wanted}-${reasoningEffort}`);
+    if (variant) return variant;
+    if (AGY_EFFORT_TIERS.some((tier) => ids.has(`${wanted}-${tier}`))) {
+      unsupported("reasoning_effort");
+    }
+    modelUnavailable();
+  }
+  const alias = (ANTIGRAVITY_MODEL_ALIASES as Record<string, string>)[wanted];
+  for (const candidate of [alias, `${wanted}-medium`, `${wanted}-high`]) {
+    const id = candidate ? ids.get(candidate.toLowerCase()) : undefined;
+    if (id) return id;
+  }
+  const prefixed = [...ids.entries()].find(([id]) => id.startsWith(`${wanted}-`) && tierOf(id));
+  if (prefixed) return prefixed[1];
+  modelUnavailable();
 }
 
 export type AgyAcpToolResult = { toolCallId: string; content: string };
