@@ -98,12 +98,22 @@ test("rejects non-default exact sampling controls", () => {
   }
 });
 
-test("rejects seed, log probabilities, and exact token caps", () => {
+test("rejects seed and log probabilities", () => {
   expectUnsupported({ messages: [], seed: 42 }, "seed");
   expectUnsupported({ messages: [], logprobs: true }, "logprobs");
   expectUnsupported({ messages: [], top_logprobs: 2 }, "top_logprobs");
-  expectUnsupported({ messages: [], max_tokens: 100 }, "max_tokens");
-  expectUnsupported({ messages: [], max_completion_tokens: 100 }, "max_completion_tokens");
+});
+
+test("accepts token caps as unenforced upper bounds and reports them as ignored", () => {
+  // Anthropic clients always send max_tokens; agy has no output-cap control.
+  assert.deepEqual(validateAgyAcpChatRequest({ messages: [], max_tokens: 100 }).ignoredParameters, [
+    "max_tokens",
+  ]);
+  assert.deepEqual(
+    validateAgyAcpChatRequest({ messages: [], max_completion_tokens: 100 }).ignoredParameters,
+    ["max_completion_tokens"]
+  );
+  assert.deepEqual(validateAgyAcpChatRequest({ messages: [] }).ignoredParameters, []);
 });
 
 test("rejects audio input or output semantics", () => {
