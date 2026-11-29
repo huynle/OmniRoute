@@ -236,6 +236,8 @@ export type ResolvedComboTarget = {
   authType?: string | null;
   providerId: string | null;
   connectionId: string | null;
+  /** Internal, connection-scoped request contract; never a model capacity. */
+  requestedOutputCapEnforcement?: "unenforced";
   allowedConnectionIds?: string[] | null;
   weight: number;
   label: string | null;

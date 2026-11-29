@@ -1,3 +1,4 @@
+import { resolveTransportOutputCaps } from "./transportOutputCap.ts";
 /** Round-robin combo dispatcher. Lift-as-is from combo.ts. @internal */
 import { cloneForQuality } from "./preContentTransportFailure.ts";
 import {
@@ -264,7 +265,11 @@ export async function handleRoundRobinCombo({
     if (coolingDown) return coolingDown;
   }
   const tagFilteredTargets = await applyRequestTagRouting(orderedTargets, body, log);
-  const evalRankedTargets = orderTargetsByEvalScores(tagFilteredTargets, config.evalRouting, log);
+  const evalRankedTargets = await resolveTransportOutputCaps(
+    orderTargetsByEvalScores(tagFilteredTargets, config.evalRouting, log),
+    undefined,
+    body
+  );
   // Align with the main/auto paths: combo config OR top-level settings (#8488 / #8494).
   const rrCompatFailOpen =
     (config as { compatFilterFailOpen?: unknown }).compatFilterFailOpen === true ||

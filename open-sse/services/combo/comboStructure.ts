@@ -669,7 +669,10 @@ function getTargetCompatibilityFailures(
     failures.push("structured_output");
   }
 
-  if (exceedsKnownOutputLimit(requirements.requestedOutputTokens, capabilities.maxOutputTokens)) {
+  if (
+    target.requestedOutputCapEnforcement !== "unenforced" &&
+    exceedsKnownOutputLimit(requirements.requestedOutputTokens, capabilities.maxOutputTokens)
+  ) {
     failures.push("output_tokens");
   }
 

@@ -1,3 +1,4 @@
+import { resolveTransportOutputCaps } from "./transportOutputCap.ts";
 /**
  * Production adapter for {@link partitionJevTargets}: the same pre-dispatch
  * gates the attempt loop would apply, without mutating attempt state.
@@ -138,7 +139,10 @@ export async function partitionJevTargetsForAsk(
   targets: readonly ResolvedComboTarget[],
   deps: JevBlockCheckerDeps
 ): Promise<JevPartition> {
-  const perTarget = await partitionJevTargets(targets, createJevBlockChecker(deps));
+  const perTarget = await partitionJevTargets(
+    await resolveTransportOutputCaps(targets, undefined, deps.body),
+    createJevBlockChecker(deps)
+  );
   if (perTarget.eligible.length === 0) return perTarget;
 
   const compatFailOpen =
