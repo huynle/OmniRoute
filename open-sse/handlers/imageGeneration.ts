@@ -71,6 +71,8 @@ import { handleMaxaiImageGeneration } from "./imageGeneration/providers/maxaiIma
 import { handleAdobeFireflyImageGeneration } from "./imageGeneration/providers/adobeFirefly.ts";
 import { handleSyntxImageGeneration } from "./imageGeneration/providers/syntx.ts";
 import * as geminiInline from "./imageGeneration/providers/geminiInline.ts";
+import { handleAgyAcpImageGeneration } from "./imageGeneration/providers/agyAcpImage.ts";
+import { isAgyAcpTransport } from "../services/antigravityAgyAcpTransportFlag.ts";
 import { handleAlibabaImageGeneration } from "./imageGeneration/providers/alibabaImage.ts";
 import { handleAiHordeImageGeneration } from "./imageGeneration/providers/aihorde.ts";
 import * as codexImages from "./imageGeneration/providers/codexImages.ts";
@@ -612,6 +614,23 @@ export async function handleImageGeneration({
   }
 
   if (providerConfig.format === "gemini-image") {
+    // agy-acp connections hold no Google token: images come from official agy's image tool.
+    if (
+      isAgyAcpTransport((credentials as { providerSpecificData?: unknown })?.providerSpecificData)
+    ) {
+      return handleAgyAcpImageGeneration({ model, body, credentials, log, signal });
+    }
+    if (model === "agy-image") {
+      return saveImageErrorResult({
+        provider: "antigravity",
+        model,
+        status: 400,
+        startTime: Date.now(),
+        error: "antigravity/agy-image needs an agy-acp connection (transport agy-acp)",
+        requestBody: { model: body.model },
+        retryable: false,
+      });
+    }
     return handleGeminiImageGeneration({ model, providerConfig, body, credentials, log });
   }
 

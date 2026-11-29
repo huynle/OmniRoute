@@ -305,6 +305,25 @@ function handle(message) {
       pendingPrompts.set(params.sessionId, message.id);
       return;
     }
+    if (scenario === "image" || scenario === "image-none") {
+      // Like official agy 1.5.19: uploaded images land in brain/<sessionId>/.user_uploaded, generated
+      // ones in brain/<sessionId>/<name>_<ms>.jpg; ACP only carries a text reply.
+      const dir = path.join(appDataDir, ".gemini", "antigravity-cli", "brain", params.sessionId);
+      fs.mkdirSync(path.join(dir, ".user_uploaded"), { recursive: true });
+      const blocks = params.prompt || [];
+      blocks.filter((b) => b.type === "image").forEach((b, i) => {
+        fs.writeFileSync(path.join(dir, ".user_uploaded", "uploaded_media_" + i + ".jpg"), Buffer.from(b.data, "base64"));
+      });
+      const text = blocks.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+      const count = Number((/exactly (\d+) image/.exec(text) || [])[1] || 1);
+      if (scenario === "image") {
+        for (let i = 0; i < count; i++) {
+          fs.writeFileSync(path.join(dir, "picture_" + (1000 + i) + ".jpg"), Buffer.from("JPEG-" + i));
+        }
+      }
+      textUpdate(params.sessionId, "Saved.");
+      return send({ id: message.id, result: { stopReason: "end_turn", usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 } } });
+    }
     if (scenario === "quota-429") {
       // Like official agy 1.5.19 on an exhausted quota: nothing over ACP, retry lines in its
       // own log file (named by pid under $HOME/.gemini/antigravity-cli/log), until cancelled.
