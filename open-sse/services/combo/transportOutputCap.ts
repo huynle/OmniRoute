@@ -26,7 +26,7 @@ export async function resolveTransportOutputCaps(
   } catch {
     return targets.map(({ requestedOutputCapEnforcement: _previous, ...plain }) => plain);
   }
-  return targets.flatMap((target) => {
+  const expanded = targets.flatMap((target) => {
     // Discard stale annotations before resolving the actual account contract.
     const { requestedOutputCapEnforcement: _previous, ...plain } = target;
     if (!["antigravity", "agy"].includes(target.providerId || target.provider)) return [plain];
@@ -59,5 +59,21 @@ export async function resolveTransportOutputCaps(
       requestedOutputCapEnforcement: "unenforced" as const,
     }));
     return target.connectionId ? scoped : [...scoped, plain];
+  });
+  // Reprocessing the retained unpinned target regenerates scoped candidates.
+  // Keep the first concrete identity; different accounts, restrictions and
+  // declared execution keys remain separate routing candidates.
+  const seen = new Set<string>();
+  return expanded.filter((target) => {
+    const key = JSON.stringify([
+      target.executionKey,
+      target.modelStr,
+      target.providerId || target.provider,
+      target.connectionId,
+      target.allowedConnectionIds,
+    ]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
   });
 }
