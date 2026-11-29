@@ -425,3 +425,74 @@ test("a slow stream still gets its 200 headers after the bounded hold", async ()
   assert.ok(Date.now() - started < 1_500);
   await response.body?.cancel();
 });
+
+// Antigravity answers a fake 429 RESOURCE_EXHAUSTED when the *system instruction* carries
+// patterns of third-party harnesses (OpenCode's own prompt, 2026-11-29), but lets the same text
+// through in a user turn. So client instructions open the session's first user turn instead.
+test("delivers client system instructions in the first user turn, never as agy's system prompt", async () => {
+  const { profileDir, runtime } = fixture();
+  const system = "You are an AI agent running in OpenCode.\ntools.opencode.session_move({})";
+  const first = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: {
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: "hi" },
+      ],
+    },
+  });
+  assert.equal(first.status, 200);
+  const created = readFakeAgyLog(profileDir, "frames.jsonl").find((f) => f.method === "session/new")
+    ?.params as JsonRecord;
+  assert.equal(created._meta, undefined, "no system prompt append sent to agy");
+  const opening = prompts(profileDir).at(-1)?.params as JsonRecord;
+  const blocks = opening.prompt as JsonRecord[];
+  assert.equal(blocks.length, 2);
+  assert.match(String(blocks[0].text), /system instructions/i);
+  assert.ok(String(blocks[0].text).includes(system), "instructions are passed word for word");
+  assert.deepEqual(blocks[1], { type: "text", text: "hi" });
+
+  // The same conversation continues in the same agy session: not repeated.
+  const second = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: {
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "hello" },
+        { role: "user", content: "again" },
+      ],
+    },
+  });
+  assert.equal(second.status, 200);
+  assert.equal(sessionsCreated(profileDir), 1);
+  assert.deepEqual((prompts(profileDir).at(-1)?.params as JsonRecord).prompt, [
+    { type: "text", text: "again" },
+  ]);
+});
+
+test("changed client instructions open a fresh session that receives the new ones", async () => {
+  const { profileDir, runtime } = fixture();
+  const ask = (system: string) =>
+    runtime.chat({
+      scope,
+      model,
+      stream: false,
+      body: {
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: "hi" },
+        ],
+      },
+    });
+  assert.equal((await ask("Be brief.")).status, 200);
+  assert.equal((await ask("Be thorough.")).status, 200);
+  assert.equal(sessionsCreated(profileDir), 2);
+  const blocks = (prompts(profileDir).at(-1)?.params as JsonRecord).prompt as JsonRecord[];
+  assert.ok(String(blocks[0].text).includes("Be thorough."));
+  assert.ok(!String(blocks[0].text).includes("Be brief."));
+});

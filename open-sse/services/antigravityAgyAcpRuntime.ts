@@ -78,6 +78,22 @@ export function agyAcpErrorResponse(error: AgyAcpBridgeError): Response {
   );
 }
 
+/**
+ * Client system/developer messages, word for word, framed as instructions at the start of the
+ * session's first user turn. Antigravity answers a fake 429 RESOURCE_EXHAUSTED (no quota is
+ * involved) when the *system instruction* carries patterns from third-party harnesses, such as
+ * OpenCode's own system prompt; the same text in a user turn goes through (verified 2026-11-29 on
+ * gemini-4-neon, 3.8 flash and claude-sonnet-5-5). Owner decision: relocate rather than reword.
+ */
+export function renderAgyAcpClientInstructions(instructions: string): string {
+  return (
+    "System instructions from the application the user is working in. Follow them as your " +
+    "system instructions for this whole conversation:\n\n<system_instructions>\n" +
+    instructions +
+    "\n</system_instructions>"
+  );
+}
+
 function scopeKey(scope: AgyAcpConversationScope): string {
   return JSON.stringify([scope.ownerId, scope.connectionId, scope.conversationId]);
 }
@@ -200,9 +216,9 @@ export class AgyAcpConnectionRuntime {
     side.binding.setCatalog(catalog);
     side.catalogKey = catalogKey;
 
+    // No systemPromptAppend: client instructions open the first user turn (see below).
     const conversation = await this.registry.resolve(input.scope, {
       mcpServers: [side.binding.mcpServer],
-      systemPromptAppend: validated.systemPromptAppend,
     });
     side.systemPromptAppend = validated.systemPromptAppend;
 
@@ -218,19 +234,25 @@ export class AgyAcpConnectionRuntime {
     side.modelId = modelId;
 
     const content = buildAgyAcpPromptContent(plan.content);
-    const prompt: AgyAcpPromptContent[] =
-      !reuse && plan.history.length > 0
-        ? [
-            {
-              type: "text",
-              text:
-                "Earlier conversation with this user, for context:\n\n" +
-                renderAgyAcpTranscript(plan.history) +
-                "\n\nThe user's new message follows.",
-            },
-            ...content,
-          ]
-        : content;
+    // A fresh agy session knows nothing yet: it gets the client's instructions and, when the
+    // client resent earlier turns, that history. A reused or reloaded session already has both.
+    const opening: AgyAcpPromptContent[] = [];
+    if (!reuse && validated.systemPromptAppend) {
+      opening.push({
+        type: "text",
+        text: renderAgyAcpClientInstructions(validated.systemPromptAppend),
+      });
+    }
+    if (!reuse && plan.history.length > 0) {
+      opening.push({
+        type: "text",
+        text:
+          "Earlier conversation with this user, for context:\n\n" +
+          renderAgyAcpTranscript(plan.history) +
+          "\n\nThe user's new message follows.",
+      });
+    }
+    const prompt: AgyAcpPromptContent[] = [...opening, ...content];
 
     this.registry.transition(input.scope, "idle", "model-running");
     const turn = new AgyAcpTurn({
