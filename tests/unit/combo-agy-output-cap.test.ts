@@ -134,3 +134,35 @@ test("round-robin dispatch also scopes oversize output requests to ACP", async (
   assert.equal(attempts.length, 1);
   assert.ok(JSON.stringify(attempts[0]).includes("allowedConnectionIds"));
 });
+
+test("direct repeated expansion preserves the complete pool and distinct account restrictions", async () => {
+  for (const connections of [[acp], [acp, { ...acp, id: "acp2" }]]) {
+    const load = async () => connections;
+    const body = { max_tokens: 128000 };
+    const once = await resolveTransportOutputCaps([unpinned], load, body);
+    assert.equal(once.length, connections.length + 1);
+    assert.deepEqual(await resolveTransportOutputCaps(once, load, body), once);
+  }
+});
+
+test("deduplication preserves different declared keys and connection restrictions in order", async () => {
+  const inputs = [
+    { ...unpinned, executionKey: "first", allowedConnectionIds: ["acp"] },
+    { ...unpinned, executionKey: "second", allowedConnectionIds: ["acp2"] },
+    { ...unpinned, executionKey: "first", allowedConnectionIds: ["oauth"] },
+  ];
+  const load = async () => [acp, { ...acp, id: "acp2" }];
+  const body = { max_tokens: 128000 };
+  const once = await resolveTransportOutputCaps(inputs, load, body);
+  assert.deepEqual(
+    once.map((t) => [t.executionKey, t.allowedConnectionIds]),
+    [
+      ["first|output-cap|acp", ["acp"]],
+      ["first", ["acp"]],
+      ["second|output-cap|acp2", ["acp2"]],
+      ["second", ["acp2"]],
+      ["first", ["oauth"]],
+    ]
+  );
+  assert.deepEqual(await resolveTransportOutputCaps(once, load, body), once);
+});
