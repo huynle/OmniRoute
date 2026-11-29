@@ -1,3 +1,4 @@
+import { resolveTransportOutputCaps } from "./transportOutputCap.ts";
 /**
  * resolveComboTargetPipeline — the target-resolution phase of handleComboChat (combo.ts).
  *
@@ -714,6 +715,7 @@ async function applyContinuityFilters(
   }
   // #8488 / #8494: fail closed when hard capability filters empty the pool.
   // Opt-in escape hatch: combo.config.compatFilterFailOpen OR settings.compatFilterFailOpen.
+  orderedTargets = await resolveTransportOutputCaps(orderedTargets, undefined, body);
   const preCompatTargets = orderedTargets;
   const compatibility = resolveTargetRequestCompatibility(orderedTargets, body, log, undefined, {
     failOpen: isEnabledInConfigOrSettings(config, settings, "compatFilterFailOpen"),

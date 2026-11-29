@@ -1,3 +1,4 @@
+import { resolveTransportOutputCaps } from "./transportOutputCap.ts";
 import {
   errorResponse,
   unavailableResponse,
@@ -315,9 +316,13 @@ export async function resolveAutoStrategyOrder(
   // Recheck before scoring so unsupported transports cannot consume the retry
   // budget, and retain this pool even when candidate telemetry is unavailable.
   if (hasMediaRequirements(deriveRequestCompatibilityRequirements(body))) {
-    eligibleTargets = filterTargetsByRequestCompatibility(eligibleTargets, body, log, combo.name, {
-      ...resolveOutputLimitPolicy(config, settings, deps.sourceFormat, "strict"),
-    });
+    eligibleTargets = filterTargetsByRequestCompatibility(
+      await resolveTransportOutputCaps(eligibleTargets, undefined, body),
+      body,
+      log,
+      combo.name,
+      { ...resolveOutputLimitPolicy(config, settings, deps.sourceFormat, "strict") }
+    );
     if (eligibleTargets.length === 0) {
       return {
         earlyResponse: errorResponse(
