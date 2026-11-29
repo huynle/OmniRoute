@@ -383,7 +383,16 @@ export const IMAGE_PROVIDERS: Record<string, ImageProviderConfig> = {
     authType: "oauth",
     authHeader: "bearer",
     format: "gemini-image", // Special format: uses Gemini generateContent API
-    models: [{ id: "gemini-3.1-flash-image", name: "Gemini 3.1 Flash Image" }],
+    models: [
+      { id: "gemini-3.1-flash-image", name: "Gemini 3.1 Flash Image" },
+      // Served only by agy-acp connections, through official agy's own image tool
+      // (open-sse/services/antigravityAgyAcpImages.ts). Accepts text and reference images.
+      {
+        id: "agy-image",
+        name: "Antigravity Image (via agy)",
+        inputModalities: ["text", "image"],
+      },
+    ],
     supportedSizes: ["1024x1024"],
   },
 
