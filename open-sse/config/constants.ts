@@ -261,6 +261,7 @@ export const AGY_ACP_ERROR_CODES: readonly string[] = [
   "agy_acp_continuation_lost",
   "agy_acp_conversation_busy",
   "agy_acp_invalid_conversation",
+  "agy_acp_image_missing",
   "agy_acp_invalid_frame",
   "agy_acp_invalid_image",
   "agy_acp_invalid_tool_batch",

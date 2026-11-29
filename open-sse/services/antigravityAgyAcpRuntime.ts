@@ -11,6 +11,11 @@ import {
   validateAgyAcpChatRequest,
   type AgyAcpPromptContent,
 } from "./antigravityAgyAcpRequest.ts";
+import {
+  generateAgyAcpImages,
+  type AgyAcpImageInput,
+  type AgyAcpImageResult,
+} from "./antigravityAgyAcpImages.ts";
 import { buildAgyAcpCompletion, streamAgyAcpCompletion } from "./antigravityAgyAcpResponse.ts";
 import {
   AgyAcpConversationRegistry,
@@ -407,6 +412,11 @@ export class AgyAcpConnectionRuntime {
       });
     }
     return this.brokerStart;
+  }
+
+  /** OpenAI image generation/edits through agy's image tool (see antigravityAgyAcpImages.ts). */
+  generateImages(input: AgyAcpImageInput): Promise<AgyAcpImageResult> {
+    return generateAgyAcpImages(this.supervisor, this.options.profileDir, input);
   }
 
   async dispose(): Promise<void> {
