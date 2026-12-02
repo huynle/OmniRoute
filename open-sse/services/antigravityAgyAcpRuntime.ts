@@ -1,0 +1,429 @@
+import { randomUUID } from "node:crypto";
+
+import { logger } from "../utils/logger.ts";
+
+import { AgyAcpToolBroker, type AgyAcpBrokerBinding } from "./antigravityAgyAcpBroker.ts";
+import {
+  buildAgyAcpPromptContent,
+  planAgyAcpTurn,
+  renderAgyAcpTranscript,
+  resolveAgyAcpModel,
+  validateAgyAcpChatRequest,
+  type AgyAcpPromptContent,
+} from "./antigravityAgyAcpRequest.ts";
+import {
+  generateAgyAcpImages,
+  type AgyAcpImageInput,
+  type AgyAcpImageResult,
+} from "./antigravityAgyAcpImages.ts";
+import { buildAgyAcpCompletion, streamAgyAcpCompletion } from "./antigravityAgyAcpResponse.ts";
+import {
+  AgyAcpConversationRegistry,
+  type AgyAcpConversationScope,
+} from "./antigravityAgyAcpSessions.ts";
+import {
+  AgyAcpBridgeError,
+  AgyAcpSupervisor,
+  type AgyAcpSupervisorOptions,
+} from "./antigravityAgyAcpSupervisor.ts";
+import { agyAcpBrokerCatalog, buildAgyAcpBatchTool } from "./antigravityAgyAcpTools.ts";
+import { AgyAcpTurn, type AgyAcpTurnEvent } from "./antigravityAgyAcpTurn.ts";
+
+type JsonRecord = Record<string, unknown>;
+
+export type AgyAcpChatInput = {
+  scope: AgyAcpConversationScope;
+  model: string;
+  body: JsonRecord;
+  stream: boolean;
+  signal?: AbortSignal | null;
+};
+
+export type AgyAcpRuntimeOptions = AgyAcpSupervisorOptions & {
+  toolTimeoutMs?: number;
+  maxConversations?: number;
+  streamHeaderHoldMs?: number;
+};
+
+type ConversationSide = {
+  binding: AgyAcpBrokerBinding;
+  /** Serialized session tool catalog: agy caches MCP tools per session. */
+  catalogKey: string | null;
+  inputFingerprint: string | null;
+  systemPromptAppend: string | null;
+  modelId: string | null;
+  turn: AgyAcpTurn | null;
+  touchedAt: number;
+};
+
+const DEFAULT_MAX_CONVERSATIONS = 256;
+/** Longest a stream waits for its first event before sending 200 headers (see respondStream). */
+const STREAM_HEADER_HOLD_MS = 15_000;
+
+/**
+ * Local agy runtime failures (missing binary, crash, timeout, login) are
+ * reported as 424 Failed Dependency: a broken local child must never trip the
+ * shared Antigravity provider breaker (408/5xx) or cool down accounts
+ * (401/403/429). Request-shape errors (4xx) keep their own status.
+ */
+export function agyAcpClientStatus(error: AgyAcpBridgeError): number {
+  return error.status >= 500 ? 424 : error.status;
+}
+
+export function agyAcpErrorResponse(error: AgyAcpBridgeError): Response {
+  return new Response(
+    JSON.stringify({
+      // Bridge messages are fixed local strings: never upstream text or stacks.
+      error: { message: error.message, type: "agy_acp_error", code: error.code },
+    }),
+    {
+      status: agyAcpClientStatus(error),
+      headers: { "Content-Type": "application/json" },
+    }
+  );
+}
+
+/**
+ * Client system/developer messages, word for word, framed as instructions at the start of the
+ * session's first user turn. Antigravity answers a fake 429 RESOURCE_EXHAUSTED (no quota is
+ * involved) when the *system instruction* carries patterns from third-party harnesses, such as
+ * OpenCode's own system prompt; the same text in a user turn goes through (verified 2026-11-29 on
+ * gemini-4-neon, 3.8 flash and claude-sonnet-5-5). Owner decision: relocate rather than reword.
+ */
+export function renderAgyAcpClientInstructions(instructions: string): string {
+  return (
+    "System instructions from the application the user is working in. Follow them as your " +
+    "system instructions for this whole conversation:\n\n<system_instructions>\n" +
+    instructions +
+    "\n</system_instructions>"
+  );
+}
+
+function scopeKey(scope: AgyAcpConversationScope): string {
+  return JSON.stringify([scope.ownerId, scope.connectionId, scope.conversationId]);
+}
+
+const log = logger("AGY_ACP");
+// Not x-omniroute-*: chatCore strips that reserved prefix from upstream responses.
+export const IGNORED_PARAMS_HEADER = "x-agy-acp-ignored-params";
+
+/** Operators need agy's own reason; clients only ever see the fixed bridge message. */
+function logBridgeFailure(error: AgyAcpBridgeError): void {
+  log.warn(`agy ACP request failed: ${error.code}`, error.detail ? { detail: error.detail } : null);
+}
+
+function asBridgeError(error: unknown): AgyAcpBridgeError {
+  if (error instanceof AgyAcpBridgeError) return error;
+  const wrapped = new AgyAcpBridgeError(
+    "Antigravity ACP request failed",
+    "agy_acp_turn_failed",
+    502
+  );
+  // Log-only: the original local exception, so operators can see what broke.
+  wrapped.detail =
+    error instanceof Error
+      ? `${error.name}: ${error.message}`.slice(0, 300)
+      : String(error).slice(0, 300);
+  return wrapped;
+}
+
+/** One authenticated agy profile: one supervised child, one broker, many conversations. */
+export class AgyAcpConnectionRuntime {
+  readonly supervisor: AgyAcpSupervisor;
+  private readonly broker = new AgyAcpToolBroker();
+  private readonly registry: AgyAcpConversationRegistry;
+  private readonly sides = new Map<string, ConversationSide>();
+  private brokerStart: Promise<void> | null = null;
+
+  constructor(private readonly options: AgyAcpRuntimeOptions) {
+    this.supervisor = new AgyAcpSupervisor(options);
+    this.registry = new AgyAcpConversationRegistry(this.supervisor);
+  }
+
+  async chat(input: AgyAcpChatInput): Promise<Response> {
+    try {
+      const turn = await this.prepareTurn(input);
+      const ignored = validateAgyAcpChatRequest(input.body).ignoredParameters;
+      if (ignored.length > 0) {
+        log.info("agy ACP accepted unenforced parameters", { parameters: ignored });
+      }
+      const response = await this.respond(turn, input);
+      if (ignored.length > 0) response.headers.set(IGNORED_PARAMS_HEADER, ignored.join(","));
+      return response;
+    } catch (error) {
+      const bridge = asBridgeError(error);
+      logBridgeFailure(bridge);
+      return agyAcpErrorResponse(bridge);
+    }
+  }
+
+  private async prepareTurn(input: AgyAcpChatInput): Promise<AgyAcpTurn> {
+    const validated = validateAgyAcpChatRequest(input.body);
+    const plan = planAgyAcpTurn(input.body.messages);
+    const key = scopeKey(input.scope);
+    await this.ensureBroker();
+    const side = this.side(key);
+
+    if (plan.kind === "tool_results") {
+      const turn = side.turn;
+      // OmniRoute restarted, or the paused turn already died: the external
+      // effects the client performed cannot be replayed into a new turn.
+      if (!turn || turn.state === "done") {
+        throw new AgyAcpBridgeError(
+          "Antigravity ACP tool continuation was lost",
+          "agy_acp_continuation_lost",
+          409
+        );
+      }
+      turn.submitToolResults(plan.results);
+      this.registry.transition(input.scope, "waiting-for-client-tool", "model-running");
+      side.inputFingerprint = plan.inputFingerprint;
+      return turn;
+    }
+
+    if (side.turn && (side.turn.state === "done" || side.turn.state === "failed")) {
+      // A paused turn can die with no HTTP leg attached (tool timeout, crash).
+      this.markIdle(input.scope);
+    } else if (
+      side.turn &&
+      (side.turn.state === "running" || side.turn.state === "awaiting_tools")
+    ) {
+      if (side.turn.state === "running") {
+        throw new AgyAcpBridgeError(
+          "Antigravity ACP conversation already has an active request",
+          "agy_acp_conversation_busy",
+          409
+        );
+      }
+      // A new user message instead of tool results abandons the pending batch.
+      side.turn.cancel();
+      this.markIdle(input.scope);
+    }
+
+    const catalog = agyAcpBrokerCatalog(
+      buildAgyAcpBatchTool(input.body.tools, {
+        parallelToolCalls: validated.parallelToolCalls,
+        toolChoice: validated.toolChoice,
+      })
+    );
+    const catalogKey = JSON.stringify(catalog);
+    const existing = this.registry.get(input.scope);
+    const reuse =
+      !!existing &&
+      side.inputFingerprint === plan.historyFingerprint &&
+      side.systemPromptAppend === validated.systemPromptAppend &&
+      side.catalogKey === catalogKey;
+    if (!reuse && existing) {
+      this.registry.delete(input.scope);
+      side.modelId = null;
+    }
+    // Before session/new or session/load: agy lists the MCP tools exactly then.
+    side.binding.setCatalog(catalog);
+    side.catalogKey = catalogKey;
+
+    // No systemPromptAppend: client instructions open the first user turn (see below).
+    const conversation = await this.registry.resolve(input.scope, {
+      mcpServers: [side.binding.mcpServer],
+    });
+    side.systemPromptAppend = validated.systemPromptAppend;
+
+    const modelId = resolveAgyAcpModel(
+      input.model,
+      validated.reasoningEffort,
+      conversation.availableModels
+    );
+    const currentModel = side.modelId ?? conversation.currentModelId;
+    if (currentModel !== modelId) {
+      await this.supervisor.setModel(conversation.sessionId, modelId);
+    }
+    side.modelId = modelId;
+
+    const content = buildAgyAcpPromptContent(plan.content);
+    // A fresh agy session knows nothing yet: it gets the client's instructions and, when the
+    // client resent earlier turns, that history. A reused or reloaded session already has both.
+    const opening: AgyAcpPromptContent[] = [];
+    if (!reuse && validated.systemPromptAppend) {
+      opening.push({
+        type: "text",
+        text: renderAgyAcpClientInstructions(validated.systemPromptAppend),
+      });
+    }
+    if (!reuse && plan.history.length > 0) {
+      opening.push({
+        type: "text",
+        text:
+          "Earlier conversation with this user, for context:\n\n" +
+          renderAgyAcpTranscript(plan.history) +
+          "\n\nThe user's new message follows.",
+      });
+    }
+    const prompt: AgyAcpPromptContent[] = [...opening, ...content];
+
+    this.registry.transition(input.scope, "idle", "model-running");
+    const turn = new AgyAcpTurn({
+      supervisor: this.supervisor,
+      binding: side.binding,
+      sessionId: conversation.sessionId,
+      prompt,
+      tools: input.body.tools,
+      parallelToolCalls: validated.parallelToolCalls,
+      toolChoice: validated.toolChoice,
+      toolTimeoutMs: this.options.toolTimeoutMs,
+    });
+    side.turn = turn;
+    side.inputFingerprint = plan.inputFingerprint;
+    turn.start();
+    return turn;
+  }
+
+  private respond(turn: AgyAcpTurn, input: AgyAcpChatInput): Response | Promise<Response> {
+    const meta = {
+      id: `chatcmpl-${randomUUID()}`,
+      model: input.model,
+      created: Math.floor(Date.now() / 1000),
+    };
+    const events = this.trackLeg(turn, input.scope, input.signal);
+    if (input.stream) return this.respondStream(turn, events, meta);
+    return buildAgyAcpCompletion(events, meta).then(
+      (completion) =>
+        new Response(JSON.stringify(completion), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      (error: unknown) => {
+        const bridge = asBridgeError(error);
+        logBridgeFailure(bridge);
+        return agyAcpErrorResponse(bridge);
+      }
+    );
+  }
+
+  /**
+   * Hold the SSE headers briefly for the leg's first event, so a failure before any output (an
+   * upstream quota 429 fails on agy's 2nd retry, ~5 s in) keeps its real HTTP status instead of
+   * becoming an error frame inside a 200 stream. The hold is bounded: after it, headers go out
+   * as before and chatCore's stream stall detection still covers a stuck agy.
+   */
+  private async respondStream(
+    turn: AgyAcpTurn,
+    events: AsyncGenerator<AgyAcpTurnEvent>,
+    meta: { id: string; model: string; created: number }
+  ): Promise<Response> {
+    const pending = events.next();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const first = await Promise.race([
+      pending,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(
+          () => resolve(null),
+          this.options.streamHeaderHoldMs ?? STREAM_HEADER_HOLD_MS
+        );
+        timer.unref?.();
+      }),
+    ]);
+    clearTimeout(timer);
+    if (first && !first.done && first.value.type === "error") {
+      await events.return(undefined);
+      logBridgeFailure(first.value.error);
+      return agyAcpErrorResponse(first.value.error);
+    }
+    async function* replay(): AsyncGenerator<AgyAcpTurnEvent> {
+      const head = await pending;
+      if (head.done) return;
+      yield head.value;
+      yield* events;
+    }
+    return new Response(streamAgyAcpCompletion(replay(), meta, { onCancel: () => turn.cancel() }), {
+      status: 200,
+      headers: {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      },
+    });
+  }
+
+  /** Mirror each leg's outcome into the registry's turn phase. */
+  private async *trackLeg(
+    turn: AgyAcpTurn,
+    scope: AgyAcpConversationScope,
+    signal?: AbortSignal | null
+  ): AsyncGenerator<AgyAcpTurnEvent> {
+    for await (const event of turn.nextLeg(signal)) {
+      if (event.type === "tool_calls") {
+        this.registry.transition(scope, "model-running", "waiting-for-client-tool");
+      } else if (event.type === "done" || event.type === "error") {
+        this.markIdle(scope);
+      }
+      yield event;
+    }
+  }
+
+  private markIdle(scope: AgyAcpConversationScope): void {
+    const phase = this.registry.get(scope)?.phase;
+    if (phase === "model-running") this.registry.transition(scope, phase, "idle");
+    else if (phase === "waiting-for-client-tool") {
+      this.registry.transition(scope, phase, "model-running");
+      this.registry.transition(scope, "model-running", "idle");
+    }
+  }
+
+  private side(key: string): ConversationSide {
+    let side = this.sides.get(key);
+    if (!side) {
+      this.evictIdle();
+      side = {
+        binding: this.broker.bind(),
+        catalogKey: null,
+        inputFingerprint: null,
+        systemPromptAppend: null,
+        modelId: null,
+        turn: null,
+        touchedAt: Date.now(),
+      };
+      this.sides.set(key, side);
+    }
+    side.touchedAt = Date.now();
+    return side;
+  }
+
+  /** Bound memory: drop the least recently used conversations that are not mid-turn. */
+  private evictIdle(): void {
+    const limit = this.options.maxConversations ?? DEFAULT_MAX_CONVERSATIONS;
+    if (this.sides.size < limit) return;
+    const idle = [...this.sides.entries()]
+      .filter(
+        ([, side]) => !side.turn || side.turn.state === "done" || side.turn.state === "failed"
+      )
+      .sort((a, b) => a[1].touchedAt - b[1].touchedAt);
+    for (const [key, side] of idle.slice(0, this.sides.size - limit + 1)) {
+      side.binding.revoke();
+      this.sides.delete(key);
+      const [ownerId, connectionId, conversationId] = JSON.parse(key) as string[];
+      this.registry.delete({ ownerId, connectionId, conversationId });
+    }
+  }
+
+  private ensureBroker(): Promise<void> {
+    if (!this.brokerStart) {
+      this.brokerStart = this.broker.start().catch((error: unknown) => {
+        this.brokerStart = null;
+        throw error;
+      });
+    }
+    return this.brokerStart;
+  }
+
+  /** OpenAI image generation/edits through agy's image tool (see antigravityAgyAcpImages.ts). */
+  generateImages(input: AgyAcpImageInput): Promise<AgyAcpImageResult> {
+    return generateAgyAcpImages(this.supervisor, this.options.profileDir, input);
+  }
+
+  async dispose(): Promise<void> {
+    for (const side of this.sides.values()) side.turn?.cancel();
+    this.sides.clear();
+    this.registry.clear();
+    this.supervisor.dispose();
+    await this.broker.close();
+  }
+}

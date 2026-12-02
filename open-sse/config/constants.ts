@@ -246,9 +246,53 @@ export const EXECUTOR_CONTRACT_VIOLATION_CODE = "executor_contract_violation";
  */
 export const DEVIN_BRIDGE_NOT_CONFIGURED_CODE = "devin_bridge_not_configured";
 export const UNSAFE_DEVIN_HOME_CODE = "unsafe_devin_home";
+/**
+ * Every typed failure of the opt-in Antigravity `agy-acp` transport (a local,
+ * supervised official agy child). None may cool the connection, trip the shared
+ * Antigravity breaker, or be replayed on another account: a replay could resend a
+ * prompt into a stateful session, and account rotation would silently fail over
+ * to the direct OAuth transport, which the agy-acp design forbids.
+ */
+export const AGY_ACP_ERROR_CODES: readonly string[] = [
+  "agy_acp_binary_missing",
+  "agy_acp_binary_not_configured",
+  "agy_acp_cancelled",
+  "agy_acp_conflicting_tool_result",
+  "agy_acp_continuation_lost",
+  "agy_acp_conversation_busy",
+  "agy_acp_invalid_conversation",
+  "agy_acp_image_missing",
+  "agy_acp_invalid_frame",
+  "agy_acp_invalid_image",
+  "agy_acp_invalid_tool_batch",
+  "agy_acp_invalid_tool_catalog",
+  "agy_acp_invalid_tool_choice",
+  "agy_acp_invalid_tool_result",
+  "agy_acp_invalid_turn_state",
+  "agy_acp_login_required",
+  "agy_acp_missing_connection",
+  "agy_acp_missing_session_id",
+  "agy_acp_missing_tool_results",
+  "agy_acp_model_unavailable",
+  "agy_acp_process_exited",
+  "agy_acp_process_unavailable",
+  "agy_acp_remote_image_unsupported",
+  "agy_acp_quota_exhausted",
+  "agy_acp_rpc_error",
+  "agy_acp_spawn_failed",
+  "agy_acp_startup_timeout",
+  "agy_acp_supervisor_disposed",
+  "agy_acp_timeout",
+  "agy_acp_tool_timeout",
+  "agy_acp_turn_failed",
+  "agy_acp_unsupported_content",
+  "agy_acp_unsupported_parameter",
+  "agy_acp_unsupported_protocol",
+];
 export const LOCAL_CONFIGURATION_ERROR_CODES: ReadonlySet<string> = new Set([
   DEVIN_BRIDGE_NOT_CONFIGURED_CODE,
   UNSAFE_DEVIN_HOME_CODE,
+  ...AGY_ACP_ERROR_CODES,
 ]);
 
 export {

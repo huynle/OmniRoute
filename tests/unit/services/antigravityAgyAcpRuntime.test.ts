@@ -1,0 +1,498 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { createFakeAgyAcp, readFakeAgyLog } from "../../helpers/fakeAgyAcp.ts";
+
+const { AgyAcpConnectionRuntime } =
+  await import("../../../open-sse/services/antigravityAgyAcpRuntime.ts");
+
+type Runtime = InstanceType<typeof AgyAcpConnectionRuntime>;
+type JsonRecord = Record<string, unknown>;
+
+const runtimes: Runtime[] = [];
+const roots: string[] = [];
+
+test.afterEach(async () => {
+  await Promise.all(runtimes.splice(0).map((runtime) => runtime.dispose()));
+  for (const root of roots.splice(0)) {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+function fixture(binaryOverride?: string, scenario = "normal") {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-runtime-"));
+  roots.push(root);
+  const fake = createFakeAgyAcp(root, scenario);
+  const runtime = new AgyAcpConnectionRuntime({
+    ...fake,
+    binaryPath: binaryOverride ?? fake.binaryPath,
+    cwd: root,
+    startupTimeoutMs: 3_000,
+    requestTimeoutMs: 3_000,
+    toolTimeoutMs: 3_000,
+    logPollIntervalMs: 20,
+  });
+  runtimes.push(runtime);
+  return { root, profileDir: fake.profileDir, runtime };
+}
+
+const scope = { ownerId: "key-1", connectionId: "conn-1", conversationId: "conv-1" };
+const model = "gemini-4-neon-high";
+
+const weatherTool = {
+  type: "function",
+  function: {
+    name: "get_weather",
+    parameters: {
+      type: "object",
+      properties: { city: { type: "string" } },
+      required: ["city"],
+      additionalProperties: false,
+    },
+  },
+};
+const calendarTool = {
+  type: "function",
+  function: {
+    name: "get_calendar",
+    parameters: {
+      type: "object",
+      properties: { date: { type: "string" } },
+      required: ["date"],
+      additionalProperties: false,
+    },
+  },
+};
+
+async function json(response: Response): Promise<JsonRecord> {
+  return (await response.json()) as JsonRecord;
+}
+
+async function sse(response: Response): Promise<unknown[]> {
+  const text = await response.text();
+  return text
+    .split("\n\n")
+    .filter(Boolean)
+    .map((frame) => frame.replace(/^data: /, ""))
+    .map((data) => (data === "[DONE]" ? data : JSON.parse(data)));
+}
+
+function prompts(profileDir: string) {
+  return readFakeAgyLog(profileDir, "frames.jsonl").filter(
+    (frame) => frame.method === "session/prompt"
+  );
+}
+
+function sessionsCreated(profileDir: string) {
+  return readFakeAgyLog(profileDir, "frames.jsonl").filter(
+    (frame) => frame.method === "session/new"
+  ).length;
+}
+
+test("answers a non-streaming chat and reuses the ACP session for the follow-up", async () => {
+  const { profileDir, runtime } = fixture();
+  const first = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { messages: [{ role: "user", content: "hi" }] },
+  });
+  assert.equal(first.status, 200);
+  const completion = await json(first);
+  assert.deepEqual((completion.choices as JsonRecord[])[0].message, {
+    role: "assistant",
+    content: "hello",
+  });
+
+  const second = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: {
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "hello (client re-serialized)" },
+        { role: "user", content: "again" },
+      ],
+    },
+  });
+  assert.equal(second.status, 200);
+  assert.equal(sessionsCreated(profileDir), 1);
+  const lastPrompt = prompts(profileDir).at(-1)?.params as JsonRecord;
+  assert.deepEqual(lastPrompt.prompt, [{ type: "text", text: "again" }]);
+});
+
+test("starts a fresh session seeded with a transcript when history diverges", async () => {
+  const { profileDir, runtime } = fixture();
+  await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { messages: [{ role: "user", content: "hi" }] },
+  });
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: {
+      messages: [
+        { role: "user", content: "hi (edited)" },
+        { role: "assistant", content: "hello" },
+        { role: "user", content: "next" },
+      ],
+    },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(sessionsCreated(profileDir), 2);
+  const prompt = (prompts(profileDir).at(-1)?.params as JsonRecord).prompt as JsonRecord[];
+  assert.match(String(prompt[0].text), /User:\nhi \(edited\)/);
+  assert.deepEqual(prompt.at(-1), { type: "text", text: "next" });
+});
+
+test("bridges a parallel client tool batch across two streaming HTTP requests", async () => {
+  const { profileDir, runtime } = fixture();
+  fs.writeFileSync(
+    path.join(profileDir, "tool-plan.json"),
+    JSON.stringify({
+      calls: [
+        { name: "get_weather", arguments: { city: "Austin" } },
+        { name: "get_calendar", arguments: { date: "2026-11-28" } },
+      ],
+    })
+  );
+  const messages: JsonRecord[] = [{ role: "user", content: "use tools please" }];
+  const tools = [weatherTool, calendarTool];
+
+  const first = await sse(
+    await runtime.chat({ scope, model, stream: true, body: { messages, tools } })
+  );
+  const choices = first
+    .filter((frame) => frame !== "[DONE]")
+    .map((frame) => ((frame as JsonRecord).choices as JsonRecord[])[0]);
+  const toolDelta = choices.find((choice) => (choice.delta as JsonRecord).tool_calls);
+  const toolCalls = (toolDelta?.delta as JsonRecord).tool_calls as Array<{
+    id: string;
+    function: { name: string; arguments: string };
+  }>;
+  assert.deepEqual(
+    toolCalls.map((call) => [call.function.name, JSON.parse(call.function.arguments)]),
+    [
+      ["get_weather", { city: "Austin" }],
+      ["get_calendar", { date: "2026-11-28" }],
+    ]
+  );
+  assert.equal(choices.at(-1)?.finish_reason, "tool_calls");
+  assert.equal(first.at(-1), "[DONE]");
+
+  const [listed] = readFakeAgyLog(profileDir, "mcp-tools.jsonl");
+  assert.deepEqual(
+    ((listed.tools as JsonRecord[]) ?? []).map((tool) => tool.name),
+    ["submit_tool_batch"]
+  );
+
+  const second = await sse(
+    await runtime.chat({
+      scope,
+      model,
+      stream: true,
+      body: {
+        tools,
+        messages: [
+          ...messages,
+          {
+            role: "assistant",
+            content: "Let me check. ",
+            tool_calls: toolCalls.map((call) => ({ ...call, type: "function" })),
+          },
+          { role: "tool", tool_call_id: toolCalls[1].id, content: "no meetings" },
+          { role: "tool", tool_call_id: toolCalls[0].id, content: "sunny" },
+        ],
+      },
+    })
+  );
+  const text = second
+    .filter((frame) => frame !== "[DONE]")
+    .map((frame) => ((frame as JsonRecord).choices as JsonRecord[])[0].delta as JsonRecord)
+    .map((delta) => delta.content ?? "")
+    .join("");
+  assert.match(text, /tool results: /);
+  assert.deepEqual(JSON.parse(text.replace("tool results: ", "")), {
+    results: [
+      { name: "get_weather", content: "sunny" },
+      { name: "get_calendar", content: "no meetings" },
+    ],
+  });
+  assert.equal(second.at(-1), "[DONE]");
+  assert.equal(prompts(profileDir).length, 1, "the tool round trip stays in one ACP prompt");
+});
+
+test("fails closed when tool results arrive with no live paused turn", async () => {
+  const { runtime } = fixture();
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: {
+      messages: [
+        { role: "user", content: "x" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            { id: "call_x", type: "function", function: { name: "a", arguments: "{}" } },
+          ],
+        },
+        { role: "tool", tool_call_id: "call_x", content: "done" },
+      ],
+    },
+  });
+  assert.equal(response.status, 409);
+  assert.equal(((await json(response)).error as JsonRecord).code, "agy_acp_continuation_lost");
+});
+
+test("rejects unknown models and unsupported parameters with typed 422 errors", async () => {
+  const { runtime } = fixture();
+  const unknownModel = await runtime.chat({
+    scope,
+    model: "not-a-model",
+    stream: false,
+    body: { messages: [{ role: "user", content: "x" }] },
+  });
+  assert.equal(unknownModel.status, 422);
+  assert.equal(((await json(unknownModel)).error as JsonRecord).code, "agy_acp_model_unavailable");
+
+  const seed = await runtime.chat({
+    scope: { ...scope, conversationId: "conv-2" },
+    model,
+    stream: false,
+    body: { seed: 1, messages: [{ role: "user", content: "x" }] },
+  });
+  assert.equal(seed.status, 422);
+  assert.equal(((await json(seed)).error as JsonRecord).code, "agy_acp_unsupported_parameter");
+});
+
+test("selects a different discovered model before prompting", async () => {
+  const { profileDir, runtime } = fixture();
+  const response = await runtime.chat({
+    scope,
+    model: "claude-sonnet-4-6",
+    stream: false,
+    body: { messages: [{ role: "user", content: "x" }] },
+  });
+  assert.equal(response.status, 200);
+  const setModel = readFakeAgyLog(profileDir, "frames.jsonl").find(
+    (frame) => frame.method === "session/set_model"
+  );
+  assert.equal((setModel?.params as JsonRecord).modelId, "claude-sonnet-4-6");
+});
+
+test("reports a missing agy binary as a local 424 that cannot trip provider resilience", async () => {
+  const { root, runtime } = fixture();
+  void root;
+  const broken = new AgyAcpConnectionRuntime({
+    binaryPath: path.join(os.tmpdir(), "definitely-missing-agy-binary"),
+    profileDir: path.join(roots[0], "broken-profile"),
+    cwd: roots[0],
+    startupTimeoutMs: 2_000,
+  });
+  runtimes.push(broken);
+  void runtime;
+  const response = await broken.chat({
+    scope,
+    model,
+    stream: false,
+    body: { messages: [{ role: "user", content: "x" }] },
+  });
+  assert.equal(response.status, 424);
+  const error = (await json(response)).error as JsonRecord;
+  assert.match(String(error.code), /^agy_acp_/);
+  assert.doesNotMatch(JSON.stringify(error), /definitely-missing/);
+});
+
+test("starts a fresh session when the client's tool catalog changes, since agy caches MCP tools", async () => {
+  const { profileDir, runtime } = fixture();
+  const ask = (tools: unknown[]) =>
+    runtime.chat({
+      scope,
+      model,
+      stream: false,
+      body: {
+        tools,
+        messages:
+          tools.length === 1
+            ? [{ role: "user", content: "hi" }]
+            : [
+                { role: "user", content: "hi" },
+                { role: "assistant", content: "hello" },
+                { role: "user", content: "again" },
+              ],
+      },
+    });
+  assert.equal((await ask([weatherTool])).status, 200);
+  assert.equal((await ask([weatherTool, calendarTool])).status, 200);
+  assert.equal(sessionsCreated(profileDir), 2);
+  const listings = readFakeAgyLog(profileDir, "mcp-tools.jsonl");
+  const description = (listing: Record<string, unknown>) =>
+    String(((listing.tools as Array<{ description?: string }>)[0] ?? {}).description);
+  assert.doesNotMatch(description(listings[0]), /get_calendar/);
+  assert.match(description(listings[1]), /get_calendar/);
+});
+
+test("discloses unenforced token caps in a response header instead of rejecting", async () => {
+  const { runtime } = fixture();
+  for (const stream of [false, true]) {
+    const response = await runtime.chat({
+      scope: { ...scope, conversationId: `caps-${stream}` },
+      model,
+      stream,
+      body: { max_tokens: 64, messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-agy-acp-ignored-params"), "max_tokens");
+    await response.text();
+  }
+});
+
+for (const stream of [true, false]) {
+  test(`returns an upstream quota failure as HTTP 429 in seconds (stream=${stream})`, async () => {
+    const { runtime, profileDir } = fixture(undefined, "quota-429");
+    const started = Date.now();
+    const response = await runtime.chat({
+      scope,
+      model,
+      stream,
+      body: { model, stream, messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get("content-type"), "application/json");
+    const body = await json(response);
+    assert.deepEqual(body.error, {
+      message: "Antigravity quota is exhausted for this account and model; try again later",
+      type: "agy_acp_error",
+      code: "agy_acp_quota_exhausted",
+    });
+    assert.ok(Date.now() - started < 2_500, "fails on agy's 2nd retry, not after its 7th");
+    const deadline = Date.now() + 2_000;
+    while (
+      !readFakeAgyLog(profileDir, "frames.jsonl").some((f) => f.method === "session/cancel") &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(
+      readFakeAgyLog(profileDir, "frames.jsonl").some((f) => f.method === "session/cancel"),
+      "agy is told to stop retrying"
+    );
+
+    // The conversation is usable again right away (no stuck "running" turn).
+    const again = await runtime.chat({
+      scope,
+      model,
+      stream: false,
+      body: { model, messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(again.status, 429);
+  });
+}
+
+test("a slow stream still gets its 200 headers after the bounded hold", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-runtime-"));
+  roots.push(root);
+  const fake = createFakeAgyAcp(root, "quota-429");
+  const runtime = new AgyAcpConnectionRuntime({
+    ...fake,
+    cwd: root,
+    startupTimeoutMs: 3_000,
+    requestTimeoutMs: 3_000,
+    toolTimeoutMs: 3_000,
+    // No log polling: the turn stays silent, like a long think with no output yet.
+    logPollIntervalMs: 60_000,
+    streamHeaderHoldMs: 100,
+  });
+  runtimes.push(runtime);
+  const started = Date.now();
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: true,
+    body: { model, stream: true, messages: [{ role: "user", content: "hi" }] },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "text/event-stream");
+  assert.ok(Date.now() - started < 1_500);
+  await response.body?.cancel();
+});
+
+// Antigravity answers a fake 429 RESOURCE_EXHAUSTED when the *system instruction* carries
+// patterns of third-party harnesses (OpenCode's own prompt, 2026-11-29), but lets the same text
+// through in a user turn. So client instructions open the session's first user turn instead.
+test("delivers client system instructions in the first user turn, never as agy's system prompt", async () => {
+  const { profileDir, runtime } = fixture();
+  const system = "You are an AI agent running in OpenCode.\ntools.opencode.session_move({})";
+  const first = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: {
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: "hi" },
+      ],
+    },
+  });
+  assert.equal(first.status, 200);
+  const created = readFakeAgyLog(profileDir, "frames.jsonl").find((f) => f.method === "session/new")
+    ?.params as JsonRecord;
+  assert.equal(created._meta, undefined, "no system prompt append sent to agy");
+  const opening = prompts(profileDir).at(-1)?.params as JsonRecord;
+  const blocks = opening.prompt as JsonRecord[];
+  assert.equal(blocks.length, 2);
+  assert.match(String(blocks[0].text), /system instructions/i);
+  assert.ok(String(blocks[0].text).includes(system), "instructions are passed word for word");
+  assert.deepEqual(blocks[1], { type: "text", text: "hi" });
+
+  // The same conversation continues in the same agy session: not repeated.
+  const second = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: {
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "hello" },
+        { role: "user", content: "again" },
+      ],
+    },
+  });
+  assert.equal(second.status, 200);
+  assert.equal(sessionsCreated(profileDir), 1);
+  assert.deepEqual((prompts(profileDir).at(-1)?.params as JsonRecord).prompt, [
+    { type: "text", text: "again" },
+  ]);
+});
+
+test("changed client instructions open a fresh session that receives the new ones", async () => {
+  const { profileDir, runtime } = fixture();
+  const ask = (system: string) =>
+    runtime.chat({
+      scope,
+      model,
+      stream: false,
+      body: {
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: "hi" },
+        ],
+      },
+    });
+  assert.equal((await ask("Be brief.")).status, 200);
+  assert.equal((await ask("Be thorough.")).status, 200);
+  assert.equal(sessionsCreated(profileDir), 2);
+  const blocks = (prompts(profileDir).at(-1)?.params as JsonRecord).prompt as JsonRecord[];
+  assert.ok(String(blocks[0].text).includes("Be thorough."));
+  assert.ok(!String(blocks[0].text).includes("Be brief."));
+});
