@@ -171,6 +171,8 @@ export type HandleComboChatOptions = {
   sourceFormat?: string | null;
   endpointPath?: string | null;
   requestHeaders?: Headers | Record<string, unknown> | null;
+  /** Stable caller/conversation identity used to return tool results to their emitting target. */
+  continuationScope?: import("./toolContinuationOwner.ts").ToolContinuationScope | null;
 };
 
 export type HandleRoundRobinOptions = HandleComboChatOptions & {

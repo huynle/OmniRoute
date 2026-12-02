@@ -1259,6 +1259,13 @@ async function handleChatImplementation(
       sourceFormat,
       endpointPath: new URL(request.url).pathname,
       requestHeaders: request.headers,
+      continuationScope:
+        conversationId || sessionAffinityKey
+          ? {
+              ownerId: apiKeyInfo?.id ? String(apiKeyInfo.id) : "anonymous",
+              conversationId: String(conversationId || sessionAffinityKey),
+            }
+          : null,
       clientManagedResponsesContext:
         sourceFormat === "openai-responses" &&
         new URL(request.url).pathname.split("/").includes("responses") &&

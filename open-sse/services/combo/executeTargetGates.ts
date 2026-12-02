@@ -13,6 +13,7 @@ import {
 } from "../accountFallback.ts";
 import { isProviderInCooldown } from "../providerCooldownTracker.ts";
 import { checkCredentialGate, logCredentialSkip } from "../credentialGate.ts";
+import { isAgyAcpTransport } from "../antigravityAgyAcpTransportFlag.ts";
 import { stopProtectedPriorityTarget as stopPriorityTarget } from "./executeTargetClassify.ts";
 import { errorResponse } from "../../utils/error.ts";
 import {
@@ -36,6 +37,18 @@ import { modelAvailabilitySkipReason, type ResolvedComboTarget } from "./types.t
 import { recordSkippedConnectionCooldown } from "./skippedConnectionCooldown.ts";
 import type { PreDispatchExclusion } from "./pinRecovery.ts";
 import { getStrategyTraits } from "./strategyRegistry.ts";
+
+function requiresUnsupportedAgyAcpToolChoice(body: Record<string, unknown>): boolean {
+  const choice = body.tool_choice;
+  if (choice === undefined || choice === null || choice === "auto" || choice === "none") {
+    return false;
+  }
+  if (choice && typeof choice === "object" && !Array.isArray(choice)) {
+    const type = (choice as Record<string, unknown>).type;
+    return type !== "auto" && type !== "none";
+  }
+  return true;
+}
 
 /**
  * The breaker that keeps a target from being dispatched: the provider-wide one
@@ -391,6 +404,23 @@ export async function evaluateExecuteTargetGates(opts: {
     // model/account states, so generic OpenAI-compatible targets are unaffected.
     const connection = await getCachedProviderConnectionById(connectionId);
     if (connection) {
+      if (
+        isAgyAcpTransport(connection.providerSpecificData) &&
+        requiresUnsupportedAgyAcpToolChoice(deps.body)
+      ) {
+        deps.log.info(
+          "COMBO",
+          `Skipping ${modelStr} — agy ACP cannot guarantee the requested tool choice`
+        );
+        recordComboDecision(deps.traceInvocationId, {
+          step: target.executionKey,
+          target: modelStr,
+          decision: "skipped_before_dispatch",
+          reason: "unsupported_tool_choice",
+        });
+        bumpFallback();
+        return { kind: "skip", result: null };
+      }
       const managementHealth = await evaluateCliproxyPreflightGate({
         connection: {
           id: connectionId,
