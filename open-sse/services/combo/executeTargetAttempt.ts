@@ -79,6 +79,7 @@ import { isInstanceDraining as isDraining } from "../../utils/drainStatus.ts";
 import { applyComboTargetExhaustion } from "./targetExhaustion.ts";
 import { buildBudgetExhaustedResponse } from "./budgetExhaustion.ts";
 import { advanceNativeCodexTurnGeneration, pinNativeCodexTurn } from "./nativeCodexTurnPin.ts";
+import { recordToolContinuationOutcome } from "./toolContinuationOwner.ts";
 import { recordComboDecision } from "./decisionTrace.ts";
 import { recordProviderCooldown } from "../providerCooldownTracker.ts";
 import {
@@ -380,7 +381,7 @@ export async function executeTargetAttempt(
       effectiveComboStrategy: deps.strategy,
       failoverBeforeRetry: deps.config.failoverBeforeRetry,
     };
-    const result = await dispatchHeldReasoning(
+    let result = await dispatchHeldReasoning(
       opts,
       markCheckpointResumeBody(opts, attemptBody, dispatchTarget),
       modelStr,
@@ -817,6 +818,15 @@ export async function executeTargetAttempt(
         });
       }
 
+      result = await recordToolContinuationOutcome({
+        scope: deps.continuationScope,
+        comboName: deps.combo.name,
+        body: deps.body,
+        response: result,
+        modelStr,
+        provider,
+        connectionId: effectiveConnectionId,
+      });
       return { ok: true, response: result };
     }
 

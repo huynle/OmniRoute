@@ -123,6 +123,10 @@ import {
   resolvePinnedTurnUnusable,
   resolvePinnedTargetsLockWaitMs,
 } from "./combo/nativeCodexTurnPin.ts";
+import {
+  applyToolContinuationOwner,
+  getToolContinuationOwner,
+} from "./combo/toolContinuationOwner.ts";
 import { waitForCooldownAwareRetry } from "../../src/sse/services/cooldownAwareRetry.ts";
 import {
   pinIsDurablyUnhealthy,
@@ -874,6 +878,7 @@ async function handleComboChatInner({
   sourceFormat = null,
   endpointPath = null,
   requestHeaders = null,
+  continuationScope = null,
   invocationId,
   endpointCapability = "chat",
   scheduleTime = Date.now(),
@@ -1151,6 +1156,20 @@ async function handleComboChatInner({
     targetResolution;
   const _sticky = targetResolution.sticky;
   let orderedTargets = targetResolution.orderedTargets;
+  const activeToolContinuationOwner = getToolContinuationOwner({
+    scope: continuationScope,
+    comboName: combo.name,
+    body,
+  });
+  if (activeToolContinuationOwner) {
+    orderedTargets = applyToolContinuationOwner(orderedTargets, activeToolContinuationOwner);
+    if (orderedTargets.length === 0) {
+      return errorResponse(
+        409,
+        "The model connection that emitted this tool call is no longer available. The tool continuation cannot be replayed on another target."
+      );
+    }
+  }
   const quotaCutoffResetWindowConfig = resolveResetWindowConfig(config as Record<string, unknown>);
 
   let pinnedLockWaitMs = 0;
@@ -1406,6 +1425,7 @@ async function handleComboChatInner({
     getWeightedStepKeyForTarget,
     universalHandoffConfig,
     sourceFormat,
+    continuationScope,
     relayOptions,
     relayConfig,
   };
