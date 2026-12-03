@@ -8,7 +8,7 @@ import {
   recordToolContinuationOutcome,
 } from "../../open-sse/services/combo/toolContinuationOwner.ts";
 import { resetDbInstance } from "../../src/lib/db/core.ts";
-import { createProviderConnection } from "../../src/lib/db/providers.ts";
+import { createProviderConnection, updateProviderConnection } from "../../src/lib/db/providers.ts";
 
 const log = { debug() {}, error() {}, info() {}, warn() {} };
 const scope = { ownerId: "key-live-opencode", conversationId: "conv-live-opencode" };
@@ -442,6 +442,57 @@ test("anonymous tool-result requests fail closed without a trusted owner namespa
     sourceFormat: "claude",
     endpointPath: "/v1/messages",
     continuationScope: null,
+  } as never);
+
+  assert.equal(response.status, 409);
+  assert.equal(dispatched, false);
+});
+
+test("a continuation fails closed when its connection transport changes", async () => {
+  const connection = await createProviderConnection({
+    provider: "antigravity",
+    name: "Transport mutation owner",
+    isActive: true,
+    testStatus: "active",
+    providerSpecificData: { transport: "agy-acp" },
+  });
+  const transportScope = {
+    ownerId: "key-transport-owner",
+    conversationId: "conv-transport-owner",
+  };
+  await recordToolContinuationOutcome({
+    scope: transportScope,
+    comboName: "team-coding-transport-owner",
+    body: structuredClone(firstBody),
+    response: toolUseResponse(),
+    modelStr: "antigravity/gemini-4-neon-medium",
+    provider: "antigravity",
+    connectionId: connection.id,
+  });
+  await updateProviderConnection(connection.id, { providerSpecificData: {} });
+  let dispatched = false;
+
+  const response = await handleComboChat({
+    body: structuredClone(secondBody),
+    combo: {
+      name: "team-coding-transport-owner",
+      strategy: "priority",
+      models: [
+        {
+          kind: "model",
+          model: "antigravity/gemini-4-neon-medium",
+          providerId: "antigravity",
+          connectionId: connection.id,
+        },
+      ],
+    },
+    handleSingleModel: async () => {
+      dispatched = true;
+      return finalResponse();
+    },
+    isModelAvailable: async () => true,
+    log,
+    continuationScope: transportScope,
   } as never);
 
   assert.equal(response.status, 409);
