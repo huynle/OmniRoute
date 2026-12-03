@@ -15,6 +15,7 @@ export type ToolContinuationOwner = {
   provider: string;
   connectionId: string;
   transport: string | null;
+  connectionVerified: boolean;
   toolCallIds: string[];
   expiresAt: number;
 };
@@ -31,12 +32,16 @@ function key(scope: ToolContinuationScope, comboName: string): string {
   return JSON.stringify([scope.ownerId, scope.conversationId, comboName]);
 }
 
-async function currentConnectionTransport(connectionId: string): Promise<string | null> {
+async function currentConnectionBinding(
+  connectionId: string
+): Promise<{ exists: boolean; transport: string | null }> {
   const connection = await getCachedProviderConnectionById(connectionId);
   const providerSpecificData = record(connection?.providerSpecificData);
-  return typeof providerSpecificData?.transport === "string"
-    ? providerSpecificData.transport
-    : null;
+  return {
+    exists: !!connection,
+    transport:
+      typeof providerSpecificData?.transport === "string" ? providerSpecificData.transport : null,
+  };
 }
 
 function prune(now = Date.now()): void {
@@ -182,7 +187,9 @@ export function applyToolContinuationOwner(
 export async function isToolContinuationOwnerCurrent(
   owner: ToolContinuationOwner
 ): Promise<boolean> {
-  return (await currentConnectionTransport(owner.connectionId)) === owner.transport;
+  if (!owner.connectionVerified) return true;
+  const current = await currentConnectionBinding(owner.connectionId);
+  return current.exists && current.transport === owner.transport;
 }
 
 export async function recordToolContinuationOutcome(args: {
@@ -195,7 +202,7 @@ export async function recordToolContinuationOutcome(args: {
   connectionId: string | null;
 }): Promise<Response> {
   if (!args.scope || !args.connectionId) return args.response;
-  const transport = await currentConnectionTransport(args.connectionId);
+  const connection = await currentConnectionBinding(args.connectionId);
   const ownerKey = key(args.scope, args.comboName);
   const matchedOwner = getToolContinuationOwner({
     scope: args.scope,
@@ -225,7 +232,8 @@ export async function recordToolContinuationOutcome(args: {
       modelStr: args.modelStr,
       provider: args.provider,
       connectionId: args.connectionId as string,
-      transport,
+      transport: connection.transport,
+      connectionVerified: connection.exists,
       toolCallIds: [...new Set(toolCallIds)],
       expiresAt: now + TTL_MS,
     };
