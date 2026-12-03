@@ -126,6 +126,7 @@ import {
 import {
   applyToolContinuationOwner,
   getToolContinuationOwner,
+  isToolContinuationOwnerCurrent,
   requestToolResultIds,
 } from "./combo/toolContinuationOwner.ts";
 import { waitForCooldownAwareRetry } from "../../src/sse/services/cooldownAwareRetry.ts";
@@ -995,7 +996,10 @@ async function handleComboChatInner({
     comboName: combo.name,
     body,
   });
-  if (isToolContinuationRequest && !activeToolContinuationOwner) {
+  const hasCurrentToolContinuationOwner =
+    !!activeToolContinuationOwner &&
+    (await isToolContinuationOwnerCurrent(activeToolContinuationOwner));
+  if (isToolContinuationRequest && !hasCurrentToolContinuationOwner) {
     return errorResponse(
       409,
       "Tool continuation ownership is unavailable. Retry the original turn instead of replaying tool results."
