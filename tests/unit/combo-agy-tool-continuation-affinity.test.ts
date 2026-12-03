@@ -772,6 +772,80 @@ test("pipeline preserves its sequential contract and resumes only its final tool
   ]);
 });
 
+test("pipeline continuation resumes only the repeated-model stage that emitted the tool", async () => {
+  const connection = await createProviderConnection({
+    provider: "codex",
+    name: "Repeated pipeline stage owner",
+    isActive: true,
+    testStatus: "active",
+  });
+  const repeatedScope = {
+    ownerId: "key-pipeline-repeated",
+    conversationId: "conv-pipeline-repeated",
+  };
+  const combo = {
+    name: "team-coding-pipeline-repeated",
+    strategy: "pipeline",
+    models: [
+      {
+        id: "draft-stage",
+        model: "cx/gpt-5.6-sol-medium",
+        providerId: "codex",
+        connectionId: connection.id,
+        prompt: "Draft the approach.",
+      },
+      {
+        id: "verify-stage",
+        model: "cx/gpt-5.6-sol-medium",
+        providerId: "codex",
+        connectionId: connection.id,
+        prompt: "Verify with the required tool.",
+      },
+    ],
+  };
+  const attempts: Array<{ leg: number; executionKey: string | null }> = [];
+  let leg = 1;
+  let legAttempt = 0;
+  const options = {
+    combo,
+    handleSingleModel: async (
+      _body: Record<string, unknown>,
+      _model: string,
+      target?: { connectionId?: string | null; executionKey?: string }
+    ) => {
+      legAttempt += 1;
+      attempts.push({ leg, executionKey: target?.executionKey ?? null });
+      let response: Response;
+      if (leg === 1 && legAttempt === 2) {
+        response = toolUseResponse();
+      } else {
+        response = Response.json({
+          choices: [{ message: { role: "assistant", content: "pipeline stage output" } }],
+        });
+      }
+      response.headers.set("X-OmniRoute-Selected-Connection-Id", connection.id);
+      return response;
+    },
+    isModelAvailable: async () => true,
+    log,
+    continuationScope: repeatedScope,
+  };
+
+  const first = await handleComboChat({ ...options, body: structuredClone(firstBody) } as never);
+  await first.text();
+  leg = 2;
+  legAttempt = 0;
+  const second = await handleComboChat({ ...options, body: structuredClone(secondBody) } as never);
+  await second.text();
+
+  assert.equal(attempts.length, 3);
+  assert.notEqual(attempts[0]?.executionKey, attempts[1]?.executionKey);
+  assert.deepEqual(attempts[2], {
+    leg: 2,
+    executionKey: attempts[1]?.executionKey ?? null,
+  });
+});
+
 test("smart pipeline continuation bypasses stage replay and resumes its exact owner", async () => {
   const smartScope = { ownerId: "key-smart-owner", conversationId: "conv-smart-owner" };
   const ownerConnection = await createProviderConnection({

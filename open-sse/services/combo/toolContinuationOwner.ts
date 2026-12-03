@@ -16,6 +16,7 @@ export type ToolContinuationOwner = {
   connectionId: string;
   transport: string | null;
   connectionVerified: boolean;
+  executionKey?: string | null;
   toolCallIds: string[];
   expiresAt: number;
 };
@@ -175,6 +176,7 @@ export function applyToolContinuationOwner(
 ): ResolvedComboTarget[] {
   return targets.flatMap((target) => {
     if (target.modelStr !== owner.modelStr || target.provider !== owner.provider) return [];
+    if (owner.executionKey && target.executionKey !== owner.executionKey) return [];
     if (target.connectionId && target.connectionId !== owner.connectionId) return [];
     if (
       target.allowedConnectionIds?.length &&
@@ -211,6 +213,7 @@ export async function recordToolContinuationOutcome(args: {
   modelStr: string;
   provider: string;
   connectionId: string | null;
+  executionKey?: string | null;
 }): Promise<Response> {
   if (!args.scope || !args.connectionId) return args.response;
   if (!args.response.ok) return args.response;
@@ -246,6 +249,7 @@ export async function recordToolContinuationOutcome(args: {
       connectionId: args.connectionId as string,
       transport: connection.transport,
       connectionVerified: connection.exists,
+      executionKey: args.executionKey ?? null,
       toolCallIds: [...new Set(toolCallIds)],
       expiresAt: now + TTL_MS,
     };

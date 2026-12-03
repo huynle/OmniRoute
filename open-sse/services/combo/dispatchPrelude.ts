@@ -947,6 +947,7 @@ export async function tryPipelineDispatch(args: PipelineDispatchArgs): Promise<R
       modelStr,
       provider: resolvedTarget?.provider || parseModel(modelStr).provider || "unknown",
       connectionId: selectedConnectionId,
+      executionKey: resolvedTarget?.executionKey ?? null,
     });
   };
   const agenticConfig = (combo.config as Record<string, unknown> | null | undefined)
