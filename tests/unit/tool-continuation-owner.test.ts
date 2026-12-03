@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   clearToolContinuationOwnersForTests,
   getToolContinuationOwner,
+  isToolContinuationOwnerCurrent,
   recordToolContinuationOutcome,
 } from "../../open-sse/services/combo/toolContinuationOwner.ts";
 
@@ -413,6 +414,22 @@ test("expired ownership is pruned and cannot resume", async () => {
   } finally {
     Date.now = originalNow;
   }
+});
+
+test("a previously verified connection fails closed when it disappears", async () => {
+  assert.equal(
+    await isToolContinuationOwnerCurrent({
+      comboName,
+      modelStr: "cx/gpt-5.6-sol-medium",
+      provider: "codex",
+      connectionId: "deleted-connection",
+      transport: null,
+      connectionVerified: true,
+      toolCallIds: ["call-deleted"],
+      expiresAt: Date.now() + 60_000,
+    }),
+    false
+  );
 });
 
 test("bounded registry evicts old batches and retains recent batches", async () => {
