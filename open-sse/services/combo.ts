@@ -120,8 +120,10 @@ import {
 import {
   applyToolContinuationOwner,
   getToolContinuationOwner,
+  requestToolResultIds,
 } from "./combo/toolContinuationOwner.ts";
 import { waitForCooldownAwareRetry } from "../../src/sse/services/cooldownAwareRetry.ts";
+import { isAgyAcpTransport } from "./antigravityAgyAcpTransportFlag.ts";
 import {
   pinIsDurablyUnhealthy,
   tryFusionDispatch,
@@ -171,7 +173,10 @@ import {
   resolveHeldTruncatedResponse,
   type HeldTruncatedState,
 } from "./combo/truncatedStreamFailover.ts";
-import { evaluateExecuteTargetGates } from "./combo/executeTargetGates.ts";
+import {
+  evaluateExecuteTargetGates,
+  requiresUnsupportedAgyAcpToolChoice,
+} from "./combo/executeTargetGates.ts";
 import { executeTargetAttempt } from "./combo/executeTargetAttempt.ts";
 import type { AttemptLoopDeps, AttemptLoopState } from "./combo/attemptLoopTypes.ts";
 import { clearStaleLKGP } from "./combo/staleLkgpClear.ts";
@@ -807,6 +812,51 @@ function projectComboChatOptions(
   return { ...options, combo: projected.combo, allCombos: projected.allCombos };
 }
 
+async function expandForcedToolChoiceConnections(
+  targets: ResolvedComboTarget[],
+  body: Record<string, unknown>,
+  apiKeyAllowedConnections: string[] | null
+): Promise<ResolvedComboTarget[]> {
+  if (!requiresUnsupportedAgyAcpToolChoice(body)) return targets;
+  const pools = new Map<string, Array<Record<string, unknown>>>();
+
+  return (
+    await Promise.all(
+      targets.map(async (target) => {
+        if (target.connectionId) return [target];
+        let connections = pools.get(target.provider);
+        if (!connections) {
+          connections = (await getCachedProviderPoolConnections({
+            provider: target.provider,
+            isActive: true,
+          })) as Array<Record<string, unknown>>;
+          pools.set(target.provider, connections);
+        }
+        if (!connections.some((connection) => isAgyAcpTransport(connection.providerSpecificData))) {
+          return [target];
+        }
+        const eligibleIds = connections
+          .map((connection) => (typeof connection.id === "string" ? connection.id : ""))
+          .filter(
+            (connectionId) =>
+              connectionId.length > 0 &&
+              (!apiKeyAllowedConnections?.length ||
+                apiKeyAllowedConnections.includes(connectionId)) &&
+              (!target.allowedConnectionIds?.length ||
+                target.allowedConnectionIds.includes(connectionId))
+          );
+        if (eligibleIds.length === 0) return [target];
+        return eligibleIds.map((connectionId) => ({
+          ...target,
+          connectionId,
+          allowedConnectionIds: [connectionId],
+          executionKey: `${target.executionKey}@${connectionId}`,
+        }));
+      })
+    )
+  ).flat();
+}
+
 /**
  * #10681 egress: every combo response carries the opaque trace id in an
  * `X-OmniRoute-Combo-Trace` header so a post-incident lookup of the ordered
@@ -919,13 +969,31 @@ async function handleComboChatInner({
     resolveDeclaredTargetBudgetMs: (target) => resolveDeclaredTargetBudgetMs(config, target, log),
     log,
   });
+  const submittedToolResultIds = requestToolResultIds(body);
+  const isToolContinuationRequest = submittedToolResultIds.length > 0;
+  const usesClientToolProtocol =
+    isToolContinuationRequest ||
+    (Array.isArray(body.tools) && body.tools.length > 0 && body.tool_choice !== "none");
+  const activeToolContinuationOwner = getToolContinuationOwner({
+    scope: continuationScope,
+    comboName: combo.name,
+    body,
+  });
+  if (isToolContinuationRequest && !activeToolContinuationOwner) {
+    return errorResponse(
+      409,
+      "Tool continuation ownership is unavailable. Retry the original turn instead of replaying tool results."
+    );
+  }
 
   // Dispatch prelude: context-cache pin → fusion → chaos → pipeline → nested
   // combo-ref execute mode → round-robin. Each branch either owns the request or
   // falls through to the target iteration loop below. Implementations live in
   // combo/dispatchPrelude.ts; only the chaos + round-robin hand-offs are short
   // enough to stay inline.
-  if (pinnedModel && !hasAccountPreferences) {
+  // Client tool turns use only the common target pipeline below. The specialized
+  // prelude paths cannot all expose one final provider/model/connection owner.
+  if (!usesClientToolProtocol && pinnedModel && !hasAccountPreferences) {
     const pinnedDispatch = await tryPinnedModelDispatch({
       body,
       combo,
@@ -966,6 +1034,8 @@ async function handleComboChatInner({
     sourceFormat,
     endpointPath,
     requestHeaders,
+    continuationScope,
+    toolContinuationOwner: activeToolContinuationOwner,
     runCombo: (nestedOptions) => handleComboChat({ ...nestedOptions, endpointCapability }),
   });
   if (fusionDispatch) return fusionDispatch;
@@ -978,69 +1048,73 @@ async function handleComboChatInner({
     body.stream === true && isProviderSafetyStopsEnabled()
       ? createChaosHeaderBarrier(handleSingleModelWithTimeout, perTargetAdmission, signal)
       : null;
-  const chaosDispatch = hasAccountPreferences
-    ? null
-    : dispatchChaosFromCombo({
-        cfg,
-        comboModels: resolveComboTargets(
-          combo,
-          allCombos,
-          clampComboDepth(config.maxComboDepth),
-          hiddenModelsByProvider
-        ).map((target) => target.modelStr),
-        comboName: combo.name,
-        body,
-        handleSingleModel: chaosHeaders?.handleSingleModel ?? handleSingleModelWithTimeout,
-        log,
-        perTargetAdmission: chaosHeaders?.perTargetAdmission ?? perTargetAdmission,
-      });
+  const chaosDispatch =
+    hasAccountPreferences || usesClientToolProtocol
+      ? null
+      : dispatchChaosFromCombo({
+          cfg,
+          comboModels: resolveComboTargets(
+            combo,
+            allCombos,
+            clampComboDepth(config.maxComboDepth),
+            hiddenModelsByProvider
+          ).map((target) => target.modelStr),
+          comboName: combo.name,
+          body,
+          handleSingleModel: chaosHeaders?.handleSingleModel ?? handleSingleModelWithTimeout,
+          log,
+          perTargetAdmission: chaosHeaders?.perTargetAdmission ?? perTargetAdmission,
+        });
   if (chaosDispatch) {
     const response = await chaosDispatch;
     await chaosHeaders?.wait();
     return response;
   }
 
-  const pipelineDispatch = hasAccountPreferences
+  const pipelineDispatch =
+    hasAccountPreferences || usesClientToolProtocol
+      ? null
+      : await tryPipelineDispatch({
+          body,
+          combo,
+          config,
+          strategy,
+          settings,
+          apiKeyAllowedConnections,
+          allCombos,
+          handleSingleModelWithTimeout,
+          log,
+          hiddenModelsByProvider,
+        });
+  if (pipelineDispatch) return pipelineDispatch;
+  const runtimeUnitDispatch = usesClientToolProtocol
     ? null
-    : await tryPipelineDispatch({
+    : await tryRuntimeUnitDispatch({
+        invocationId: traceInvocationId,
         body,
         combo,
         config,
         strategy,
-        settings,
-        apiKeyAllowedConnections,
         allCombos,
+        nesting,
+        handleSingleModel,
         handleSingleModelWithTimeout,
+        isModelAvailable,
         log,
+        settings,
+        resilienceSettings,
+        relayOptions,
+        signal,
+        apiKeyAllowedConnections,
         hiddenModelsByProvider,
+        perTargetAdmission,
+        deferContextOverflowWhenCompressible,
+        compressionExclusions,
+        sourceFormat,
+        endpointPath,
+        requestHeaders,
+        runCombo: (nestedOptions) => handleComboChat({ ...nestedOptions, endpointCapability }),
       });
-  if (pipelineDispatch) return pipelineDispatch;
-  const runtimeUnitDispatch = await tryRuntimeUnitDispatch({
-    invocationId: traceInvocationId,
-    body,
-    combo,
-    config,
-    strategy,
-    allCombos,
-    nesting,
-    handleSingleModel,
-    handleSingleModelWithTimeout,
-    isModelAvailable,
-    log,
-    settings,
-    resilienceSettings,
-    relayOptions,
-    signal,
-    apiKeyAllowedConnections,
-    hiddenModelsByProvider,
-    perTargetAdmission,
-    deferContextOverflowWhenCompressible,
-    compressionExclusions,
-    sourceFormat,
-    endpointPath,
-    requestHeaders,
-    runCombo: (nestedOptions) => handleComboChat({ ...nestedOptions, endpointCapability }),
-  });
   if (runtimeUnitDispatch) return runtimeUnitDispatch;
 
   let activeNativeTurnPin = clientManagedResponsesContext
@@ -1065,7 +1139,11 @@ async function handleComboChatInner({
   // Route new round-robin turns to the specialized handler. A native Codex
   // continuation with an established provider/account pin must use the common
   // target pipeline below so it cannot rotate between tool rounds.
-  if (getStrategyTraits(strategy).usesRoundRobinLoop && !activeNativeTurnPin) {
+  if (
+    !usesClientToolProtocol &&
+    getStrategyTraits(strategy).usesRoundRobinLoop &&
+    !activeNativeTurnPin
+  ) {
     const { handleRoundRobinCombo } = await import("./combo/roundRobinCombo.ts");
     const heldAttempt: HeldTruncatedState = {};
     const roundRobinResponse = await handleRoundRobinCombo({
@@ -1124,11 +1202,11 @@ async function handleComboChatInner({
     targetResolution;
   const _sticky = targetResolution.sticky;
   let orderedTargets = targetResolution.orderedTargets;
-  const activeToolContinuationOwner = getToolContinuationOwner({
-    scope: continuationScope,
-    comboName: combo.name,
+  orderedTargets = await expandForcedToolChoiceConnections(
+    orderedTargets,
     body,
-  });
+    apiKeyAllowedConnections
+  );
   if (activeToolContinuationOwner) {
     orderedTargets = applyToolContinuationOwner(orderedTargets, activeToolContinuationOwner);
     if (orderedTargets.length === 0) {

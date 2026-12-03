@@ -42,6 +42,11 @@ import { buildFusionHandleSingleModel, extractFusionPanelSpec } from "./fusionPa
 import { expandTargetsForAllStrategies } from "./connectionAwareExpansion.ts";
 import { buildAllTargetsCoolingDownResponse, type PreDispatchExclusion } from "./pinRecovery.ts";
 import {
+  recordToolContinuationOutcome,
+  type ToolContinuationOwner,
+  type ToolContinuationScope,
+} from "./toolContinuationOwner.ts";
+import {
   expandComboSystemPromptIfPresent,
   resolveTargetFingerprint,
 } from "../comboAgentMiddleware.ts";
@@ -598,6 +603,8 @@ export async function tryFusionDispatch(args: {
   sourceFormat?: string | null;
   endpointPath?: string | null;
   requestHeaders?: Headers | Record<string, unknown> | null;
+  continuationScope?: ToolContinuationScope | null;
+  toolContinuationOwner?: ToolContinuationOwner | null;
   runCombo: RunCombo;
 }): Promise<Response | null> {
   const { cfg, combo, config, strategy, log } = args;
@@ -758,10 +765,54 @@ export async function tryFusionDispatch(args: {
           runCombo: args.runCombo,
         })
       : args.handleSingleModelWithTimeout;
+  const trackedFusionHandleSingleModel: HandleSingleModel = async (body, modelStr, target) => {
+    const owner = args.toolContinuationOwner;
+    if (owner && modelStr !== owner.modelStr) {
+      return errorResponse(
+        409,
+        "The fusion target that emitted this tool call is no longer configured."
+      );
+    }
+    const resolvedTarget =
+      target && "provider" in target && "connectionId" in target ? target : null;
+    const ownedTarget = owner
+      ? {
+          ...(resolvedTarget ?? {
+            kind: "model" as const,
+            stepId: "fusion-tool-continuation",
+            executionKey: `fusion-tool-continuation@${owner.connectionId}`,
+            modelStr: owner.modelStr,
+            provider: owner.provider,
+            providerId: owner.provider,
+            weight: 0,
+            label: null,
+          }),
+          connectionId: owner.connectionId,
+          allowedConnectionIds: [owner.connectionId],
+        }
+      : target;
+    const response = await fusionHandleSingleModel(body, modelStr, ownedTarget);
+    if (!args.continuationScope) return response;
+    const selectedConnectionId =
+      response.headers.get("X-OmniRoute-Selected-Connection-Id") ||
+      response.headers.get("x-omniroute-selected-connection-id") ||
+      null;
+    return recordToolContinuationOutcome({
+      scope: args.continuationScope,
+      comboName: combo.name,
+      body,
+      response,
+      modelStr,
+      provider:
+        owner?.provider || resolvedTarget?.provider || parseModel(modelStr).provider || "unknown",
+      connectionId:
+        selectedConnectionId || owner?.connectionId || resolvedTarget?.connectionId || null,
+    });
+  };
   return handleFusionChat({
     body: args.body,
     models: fusionModels,
-    handleSingleModel: fusionHandleSingleModel,
+    handleSingleModel: trackedFusionHandleSingleModel,
     log,
     comboName: combo.name,
     perTargetAdmission: args.perTargetAdmission,

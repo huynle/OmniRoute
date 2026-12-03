@@ -88,6 +88,62 @@ test("records a streaming tool call before the client submits its result", async
   );
 });
 
+test("records a streamed tool call before EOF so an immediate continuation can resolve", async () => {
+  const encoder = new TextEncoder();
+  let source: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const response = new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        source = controller;
+      },
+    }),
+    { headers: { "Content-Type": "text/event-stream" } }
+  );
+  const tracked = await recordToolContinuationOutcome({
+    scope,
+    comboName,
+    body: { messages: [{ role: "user", content: "use tools" }] },
+    response,
+    modelStr: "cx/gpt-5.6-sol-medium",
+    provider: "codex",
+    connectionId: "cx-stream",
+  });
+  const reader = tracked.body?.getReader();
+  assert.ok(reader);
+
+  source?.enqueue(
+    encoder.encode(
+      `data: ${JSON.stringify({
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call-before-eof",
+                  type: "function",
+                  function: { name: "lookup_code", arguments: "{}" },
+                },
+              ],
+            },
+          },
+        ],
+      })}\n\n`
+    )
+  );
+  await reader.read();
+
+  assert.equal(
+    getToolContinuationOwner({
+      scope,
+      comboName,
+      body: resultBody("call-before-eof"),
+    })?.connectionId,
+    "cx-stream"
+  );
+  await reader.cancel();
+});
+
 test("records Anthropic and Responses streaming tool-call events", async () => {
   const fixtures = [
     {
@@ -214,8 +270,56 @@ test("parallel tool IDs preserve one owner and reject unrelated results", async 
 
   assert.ok(getToolContinuationOwner({ scope, comboName, body: resultBody("call-b", "call-a") }));
   assert.equal(
+    getToolContinuationOwner({ scope, comboName, body: resultBody("call-a") }),
+    null,
+    "a partial parallel batch must not resume the owner"
+  );
+  assert.equal(
     getToolContinuationOwner({ scope, comboName, body: resultBody("call-unrelated") }),
     null
+  );
+});
+
+test("mixed valid and stale tool IDs do not match an owner", async () => {
+  await recordJson({ scope, responseBody: toolResponse("call-owned-a", "call-owned-b") });
+
+  assert.equal(
+    getToolContinuationOwner({
+      scope,
+      comboName,
+      body: resultBody("call-owned-a", "call-stale"),
+    }),
+    null
+  );
+});
+
+test("concurrent tool batches in one conversation do not overwrite each other", async () => {
+  await recordJson({
+    scope,
+    responseBody: toolResponse("call-concurrent-a"),
+    connectionId: "cx-a",
+  });
+  await recordJson({
+    scope,
+    responseBody: toolResponse("call-concurrent-b"),
+    connectionId: "cx-b",
+  });
+
+  assert.equal(
+    getToolContinuationOwner({
+      scope,
+      comboName,
+      body: resultBody("call-concurrent-a"),
+    })?.connectionId,
+    "cx-a"
+  );
+  assert.equal(
+    getToolContinuationOwner({
+      scope,
+      comboName,
+      body: resultBody("call-concurrent-b"),
+    })?.connectionId,
+    "cx-b"
   );
 });
 
@@ -255,6 +359,24 @@ test("identical tool IDs in concurrent conversations remain isolated", async () 
   );
 });
 
+test("identical conversation and tool IDs remain isolated by trusted owner", async () => {
+  const other = { ownerId: "owner-other", conversationId: scope.conversationId };
+  await Promise.all([
+    recordJson({ scope, responseBody: toolResponse("call-shared"), connectionId: "cx-a" }),
+    recordJson({ scope: other, responseBody: toolResponse("call-shared"), connectionId: "cx-b" }),
+  ]);
+
+  assert.equal(
+    getToolContinuationOwner({ scope, comboName, body: resultBody("call-shared") })?.connectionId,
+    "cx-a"
+  );
+  assert.equal(
+    getToolContinuationOwner({ scope: other, comboName, body: resultBody("call-shared") })
+      ?.connectionId,
+    "cx-b"
+  );
+});
+
 test("a justified empty completion clears ownership and process restart loses it", async () => {
   await recordJson({ scope, responseBody: toolResponse("call-final") });
   await recordJson({
@@ -274,6 +396,48 @@ test("a justified empty completion clears ownership and process restart loses it
   assert.equal(
     getToolContinuationOwner({ scope, comboName, body: resultBody("call-restart") }),
     null
+  );
+});
+
+test("expired ownership is pruned and cannot resume", async () => {
+  const originalNow = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
+  try {
+    await recordJson({ scope, responseBody: toolResponse("call-expired") });
+    now += 46 * 60_000;
+    assert.equal(
+      getToolContinuationOwner({ scope, comboName, body: resultBody("call-expired") }),
+      null
+    );
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+test("bounded registry evicts old batches and retains recent batches", async () => {
+  for (let index = 0; index <= 1_000; index += 1) {
+    await recordJson({
+      scope: { ownerId: `owner-${index}`, conversationId: `conversation-${index}` },
+      responseBody: toolResponse(`call-${index}`),
+    });
+  }
+
+  assert.equal(
+    getToolContinuationOwner({
+      scope: { ownerId: "owner-0", conversationId: "conversation-0" },
+      comboName,
+      body: resultBody("call-0"),
+    }),
+    null
+  );
+  assert.equal(
+    getToolContinuationOwner({
+      scope: { ownerId: "owner-1000", conversationId: "conversation-1000" },
+      comboName,
+      body: resultBody("call-1000"),
+    })?.connectionId,
+    "cx-json"
   );
 });
 

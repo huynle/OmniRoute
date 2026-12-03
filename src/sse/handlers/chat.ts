@@ -1260,9 +1260,11 @@ async function handleChatImplementation(
       endpointPath: new URL(request.url).pathname,
       requestHeaders: request.headers,
       continuationScope:
-        conversationId || sessionAffinityKey
+        apiKeyInfo?.id && (conversationId || sessionAffinityKey)
           ? {
-              ownerId: apiKeyInfo?.id ? String(apiKeyInfo.id) : "anonymous",
+              // API-key identity is the trusted tenant boundary. Anonymous callers
+              // cannot safely resume process-local tool ownership and fail closed.
+              ownerId: String(apiKeyInfo.id),
               conversationId: String(conversationId || sessionAffinityKey),
             }
           : null,
