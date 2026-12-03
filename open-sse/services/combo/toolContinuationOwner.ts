@@ -18,7 +18,7 @@ export type ToolContinuationOwner = {
 
 const TTL_MS = 45 * 60_000;
 const MAX_OWNERS = 1_000;
-const owners = new Map<string, ToolContinuationOwner>();
+const owners = new Map<string, ToolContinuationOwner[]>();
 
 function record(value: unknown): JsonRecord | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : null;
@@ -29,13 +29,23 @@ function key(scope: ToolContinuationScope, comboName: string): string {
 }
 
 function prune(now = Date.now()): void {
-  for (const [ownerKey, owner] of owners) {
-    if (owner.expiresAt <= now) owners.delete(ownerKey);
+  for (const [ownerKey, batches] of owners) {
+    const live = batches.filter((owner) => owner.expiresAt > now);
+    if (live.length > 0) owners.set(ownerKey, live);
+    else owners.delete(ownerKey);
   }
-  while (owners.size > MAX_OWNERS) {
-    const oldest = owners.keys().next().value as string | undefined;
-    if (!oldest) break;
-    owners.delete(oldest);
+  let total = [...owners.values()].reduce((sum, batches) => sum + batches.length, 0);
+  while (total > MAX_OWNERS) {
+    const oldestKey = owners.keys().next().value as string | undefined;
+    if (!oldestKey) break;
+    const batches = owners.get(oldestKey);
+    if (!batches?.length) {
+      owners.delete(oldestKey);
+      continue;
+    }
+    batches.shift();
+    total -= 1;
+    if (batches.length === 0) owners.delete(oldestKey);
   }
 }
 
@@ -85,7 +95,7 @@ function responseToolCallIds(body: JsonRecord): string[] {
   return [...new Set(ids)];
 }
 
-function requestToolResultIds(body: JsonRecord): string[] {
+export function requestToolResultIds(body: JsonRecord): string[] {
   const ids: string[] = [];
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const lastMessage = record(messages.at(-1));
@@ -122,10 +132,14 @@ export function getToolContinuationOwner(args: {
 }): ToolContinuationOwner | null {
   prune();
   if (!args.scope) return null;
-  const owner = owners.get(key(args.scope, args.comboName));
-  if (!owner) return null;
-  const submitted = new Set(requestToolResultIds(args.body));
-  return owner.toolCallIds.some((id) => submitted.has(id)) ? owner : null;
+  const submitted = requestToolResultIds(args.body);
+  if (submitted.length === 0) return null;
+  const matches = (owners.get(key(args.scope, args.comboName)) ?? []).filter((owner) => {
+    const owned = new Set(owner.toolCallIds);
+    const submittedIds = new Set(submitted);
+    return submittedIds.size === owned.size && [...submittedIds].every((id) => owned.has(id));
+  });
+  return matches.length === 1 ? matches[0] : null;
 }
 
 export function applyToolContinuationOwner(
@@ -171,20 +185,32 @@ export async function recordToolContinuationOutcome(args: {
     body: args.body,
   });
   const contentType = args.response.headers.get("content-type")?.toLowerCase() ?? "";
+  let recordedOwner: ToolContinuationOwner | null = null;
+  const remove = (owner: ToolContinuationOwner | null): void => {
+    if (!owner) return;
+    const remaining = (owners.get(ownerKey) ?? []).filter((candidate) => candidate !== owner);
+    if (remaining.length > 0) owners.set(ownerKey, remaining);
+    else owners.delete(ownerKey);
+  };
   const save = (toolCallIds: string[]): void => {
     if (toolCallIds.length === 0) {
-      if (matchedOwner) owners.delete(ownerKey);
+      remove(matchedOwner);
+      remove(recordedOwner);
+      recordedOwner = null;
       return;
     }
     const now = Date.now();
-    owners.set(ownerKey, {
+    remove(matchedOwner);
+    remove(recordedOwner);
+    recordedOwner = {
       comboName: args.comboName,
       modelStr: args.modelStr,
       provider: args.provider,
       connectionId: args.connectionId as string,
       toolCallIds: [...new Set(toolCallIds)],
       expiresAt: now + TTL_MS,
-    });
+    };
+    owners.set(ownerKey, [...(owners.get(ownerKey) ?? []), recordedOwner]);
     prune(now);
   };
   if (contentType.includes("text/event-stream") && args.response.body) {
@@ -199,7 +225,11 @@ export async function recordToolContinuationOutcome(args: {
         const data = line.startsWith("data:") ? line.slice(5).trim() : "";
         if (!data || data === "[DONE]") continue;
         try {
-          ids.push(...responseToolCallIds(record(JSON.parse(data)) ?? {}));
+          const found = responseToolCallIds(record(JSON.parse(data)) ?? {});
+          if (found.length > 0) {
+            ids.push(...found);
+            save([...new Set(ids)]);
+          }
         } catch {
           // A partial or non-JSON SSE field carries no ownership information.
         }

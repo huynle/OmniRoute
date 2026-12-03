@@ -4,6 +4,7 @@ import test from "node:test";
 import { handleComboChat } from "../../open-sse/services/combo.ts";
 import {
   clearToolContinuationOwnersForTests,
+  getToolContinuationOwner,
   recordToolContinuationOutcome,
 } from "../../open-sse/services/combo/toolContinuationOwner.ts";
 import { resetDbInstance } from "../../src/lib/db/core.ts";
@@ -248,6 +249,60 @@ test("required and named tool choices filter an ACP-pinned target before dispatc
   }
 });
 
+test("required tool choice filters ACP after resolving an unpinned connection pool", async () => {
+  const agyConnection = await createProviderConnection({
+    provider: "antigravity",
+    name: "Unpinned ACP forced-tool account",
+    isActive: true,
+    testStatus: "active",
+    providerSpecificData: { transport: "agy-acp" },
+  });
+  const directConnection = await createProviderConnection({
+    provider: "antigravity",
+    name: "Unpinned direct forced-tool account",
+    isActive: true,
+    testStatus: "active",
+    providerSpecificData: {},
+  });
+  const attempts: Array<{ model: string; connectionId: string | null }> = [];
+  const response = await handleComboChat({
+    body: {
+      ...structuredClone(firstBody),
+      max_tokens: 1024,
+      tool_choice: "required",
+    },
+    combo: {
+      name: "team-coding-unpinned-forced-tool",
+      strategy: "priority",
+      config: { maxRetries: 0, retryDelayMs: 0 },
+      models: [
+        {
+          kind: "model",
+          model: "antigravity/gemini-4-neon-medium",
+          providerId: "antigravity",
+        },
+      ],
+    },
+    handleSingleModel: async (_body, model, target) => {
+      attempts.push({ model, connectionId: target?.connectionId ?? null });
+      return toolUseResponse();
+    },
+    isModelAvailable: async () => true,
+    log,
+    sourceFormat: "claude",
+    endpointPath: "/v1/messages",
+    apiKeyAllowedConnections: [agyConnection.id, directConnection.id],
+  } as never);
+  await response.text();
+
+  assert.deepEqual(attempts, [
+    {
+      model: "antigravity/gemini-4-neon-medium",
+      connectionId: directConnection.id,
+    },
+  ]);
+});
+
 test("a continuation fails closed when its emitting target is no longer in the combo", async () => {
   const unrelatedConnection = await createProviderConnection({
     provider: "antigravity",
@@ -299,6 +354,322 @@ test("a continuation fails closed when its emitting target is no longer in the c
   assert.equal(response.status, 409);
   assert.equal(dispatched, false);
   assert.match(await response.text(), /cannot be replayed on another target/i);
+});
+
+test("a tool-result request fails closed after ownership is lost on restart", async () => {
+  const agy = await createProviderConnection({
+    provider: "antigravity",
+    name: "Restart Neon target",
+    isActive: true,
+    testStatus: "active",
+    providerSpecificData: { transport: "agy-acp" },
+  });
+  const cx = await createProviderConnection({
+    provider: "codex",
+    name: "Restart CX target",
+    isActive: true,
+    testStatus: "active",
+  });
+  const restartScope = { ownerId: "key-restart", conversationId: "conv-restart" };
+  await recordToolContinuationOutcome({
+    scope: restartScope,
+    comboName: "team-coding-restart",
+    body: structuredClone(firstBody),
+    response: toolUseResponse(),
+    modelStr: "cx/gpt-5.6-sol-medium",
+    provider: "codex",
+    connectionId: cx.id,
+  });
+  clearToolContinuationOwnersForTests();
+  const attempts: string[] = [];
+
+  const response = await handleComboChat({
+    body: structuredClone(secondBody),
+    combo: {
+      name: "team-coding-restart",
+      strategy: "priority",
+      models: [
+        {
+          kind: "model",
+          model: "antigravity/gemini-4-neon-medium",
+          providerId: "antigravity",
+          connectionId: agy.id,
+        },
+        {
+          kind: "model",
+          model: "cx/gpt-5.6-sol-medium",
+          providerId: "codex",
+          connectionId: cx.id,
+        },
+      ],
+    },
+    handleSingleModel: async (_body, model) => {
+      attempts.push(model);
+      return finalResponse();
+    },
+    isModelAvailable: async () => true,
+    log,
+    sourceFormat: "claude",
+    endpointPath: "/v1/messages",
+    continuationScope: restartScope,
+  } as never);
+
+  assert.equal(response.status, 409);
+  assert.deepEqual(attempts, []);
+});
+
+test("anonymous tool-result requests fail closed without a trusted owner namespace", async () => {
+  let dispatched = false;
+  const response = await handleComboChat({
+    body: structuredClone(secondBody),
+    combo: {
+      name: "team-coding-anonymous",
+      strategy: "priority",
+      models: [
+        {
+          kind: "model",
+          model: "cx/gpt-5.6-sol-medium",
+          providerId: "codex",
+        },
+      ],
+    },
+    handleSingleModel: async () => {
+      dispatched = true;
+      return finalResponse();
+    },
+    isModelAvailable: async () => true,
+    log,
+    sourceFormat: "claude",
+    endpointPath: "/v1/messages",
+    continuationScope: null,
+  } as never);
+
+  assert.equal(response.status, 409);
+  assert.equal(dispatched, false);
+});
+
+test("round-robin tool calls are recorded and continuations bypass its early dispatch loop", async () => {
+  const neon = await createProviderConnection({
+    provider: "antigravity",
+    name: "Round-robin Neon target",
+    isActive: true,
+    testStatus: "active",
+  });
+  const cx = await createProviderConnection({
+    provider: "codex",
+    name: "Round-robin CX target",
+    isActive: true,
+    testStatus: "active",
+  });
+  const rrScope = { ownerId: "key-rr", conversationId: "conv-rr" };
+  const combo = {
+    name: "team-coding-round-robin-tools",
+    strategy: "round-robin",
+    config: { maxRetries: 0, retryDelayMs: 0 },
+    models: [
+      {
+        kind: "model",
+        model: "antigravity/gemini-4-neon-medium",
+        providerId: "antigravity",
+        connectionId: neon.id,
+      },
+      {
+        kind: "model",
+        model: "cx/gpt-5.6-sol-medium",
+        providerId: "codex",
+        connectionId: cx.id,
+      },
+    ],
+  };
+  const first = await handleComboChat({
+    body: structuredClone(firstBody),
+    combo,
+    handleSingleModel: async (_body, model) => {
+      const response = toolUseResponse();
+      response.headers.set(
+        "X-OmniRoute-Selected-Connection-Id",
+        model.startsWith("cx/") ? cx.id : neon.id
+      );
+      return response;
+    },
+    isModelAvailable: async () => true,
+    log,
+    continuationScope: rrScope,
+  } as never);
+  await first.text();
+  const owner = getToolContinuationOwner({
+    scope: rrScope,
+    comboName: combo.name,
+    body: structuredClone(secondBody),
+  });
+  assert.ok(owner);
+
+  const attempts: string[] = [];
+  const second = await handleComboChat({
+    body: structuredClone(secondBody),
+    combo,
+    handleSingleModel: async (_body, model) => {
+      attempts.push(model);
+      return finalResponse();
+    },
+    isModelAvailable: async () => true,
+    log,
+    continuationScope: rrScope,
+  } as never);
+  assert.equal(second.status, 200);
+  assert.deepEqual(attempts, [owner.modelStr]);
+});
+
+test("fusion tool continuation keeps its configured judge and exact connection", async () => {
+  const fusionScope = { ownerId: "key-fusion", conversationId: "conv-fusion" };
+  const combo = {
+    name: "team-coding-fusion-tools",
+    strategy: "fusion",
+    config: { judgeModel: "cx/gpt-5.6-sol-medium" },
+    models: [
+      { kind: "model", model: "antigravity/gemini-4-neon-medium" },
+      { kind: "model", model: "claude/claude-sonnet" },
+    ],
+  };
+  const attempts: Array<{ leg: number; model: string; connectionId: string | null }> = [];
+  let leg = 1;
+  const options = {
+    combo,
+    handleSingleModel: async (
+      _body: Record<string, unknown>,
+      model: string,
+      target?: { connectionId?: string | null }
+    ) => {
+      attempts.push({ leg, model, connectionId: target?.connectionId ?? null });
+      const response = leg === 1 ? toolUseResponse() : finalResponse();
+      response.headers.set("X-OmniRoute-Selected-Connection-Id", "cx-fusion-owner");
+      return response;
+    },
+    isModelAvailable: async () => true,
+    log,
+    continuationScope: fusionScope,
+  };
+
+  const first = await handleComboChat({ ...options, body: structuredClone(firstBody) } as never);
+  await first.text();
+  leg = 2;
+  const second = await handleComboChat({ ...options, body: structuredClone(secondBody) } as never);
+  await second.text();
+
+  assert.deepEqual(attempts, [
+    { leg: 1, model: "cx/gpt-5.6-sol-medium", connectionId: null },
+    {
+      leg: 2,
+      model: "cx/gpt-5.6-sol-medium",
+      connectionId: "cx-fusion-owner",
+    },
+  ]);
+});
+
+for (const fixture of [
+  {
+    name: "pipeline",
+    combo: {
+      name: "team-coding-pipeline-tools",
+      strategy: "pipeline",
+      models: [{ model: "cx/gpt-5.6-sol-medium" }, { model: "claude/claude-sonnet" }],
+    },
+  },
+  {
+    name: "chaos",
+    combo: {
+      name: "team-coding-chaos-tools",
+      strategy: "priority",
+      config: { chaos: { enabled: true } },
+      models: [{ model: "cx/gpt-5.6-sol-medium" }, { model: "claude/claude-sonnet" }],
+    },
+  },
+] as const) {
+  test(`${fixture.name} tool requests use the ownership-aware common target path`, async () => {
+    const pathScope = {
+      ownerId: `key-${fixture.name}`,
+      conversationId: `conv-${fixture.name}`,
+    };
+    const attempts: Array<{ leg: number; model: string; connectionId: string | null }> = [];
+    let leg = 1;
+    const options = {
+      combo: fixture.combo,
+      handleSingleModel: async (
+        _body: Record<string, unknown>,
+        model: string,
+        target?: { connectionId?: string | null }
+      ) => {
+        attempts.push({ leg, model, connectionId: target?.connectionId ?? null });
+        const response = leg === 1 ? toolUseResponse() : finalResponse();
+        response.headers.set("X-OmniRoute-Selected-Connection-Id", `${fixture.name}-owner`);
+        return response;
+      },
+      isModelAvailable: async () => true,
+      log,
+      continuationScope: pathScope,
+    };
+    const first = await handleComboChat({ ...options, body: structuredClone(firstBody) } as never);
+    await first.text();
+    leg = 2;
+    const second = await handleComboChat({
+      ...options,
+      body: structuredClone(secondBody),
+    } as never);
+    await second.text();
+
+    assert.deepEqual(attempts, [
+      { leg: 1, model: "cx/gpt-5.6-sol-medium", connectionId: null },
+      {
+        leg: 2,
+        model: "cx/gpt-5.6-sol-medium",
+        connectionId: `${fixture.name}-owner`,
+      },
+    ]);
+  });
+}
+
+test("execute-mode combo refs flatten into the ownership-aware path for tool requests", async () => {
+  const runtimeScope = { ownerId: "key-runtime-unit", conversationId: "conv-runtime-unit" };
+  const leaf = {
+    name: "team-coding-runtime-leaf",
+    strategy: "priority",
+    models: [{ model: "cx/gpt-5.6-sol-medium" }],
+  };
+  const combo = {
+    name: "team-coding-runtime-parent",
+    strategy: "priority",
+    config: { nestedComboMode: "execute" },
+    models: [{ kind: "combo-ref", comboName: leaf.name }],
+  };
+  const attempts: Array<{ leg: number; model: string; connectionId: string | null }> = [];
+  let leg = 1;
+  const options = {
+    combo,
+    allCombos: [combo, leaf],
+    handleSingleModel: async (
+      _body: Record<string, unknown>,
+      model: string,
+      target?: { connectionId?: string | null }
+    ) => {
+      attempts.push({ leg, model, connectionId: target?.connectionId ?? null });
+      const response = leg === 1 ? toolUseResponse() : finalResponse();
+      response.headers.set("X-OmniRoute-Selected-Connection-Id", "runtime-owner");
+      return response;
+    },
+    isModelAvailable: async () => true,
+    log,
+    continuationScope: runtimeScope,
+  };
+  const first = await handleComboChat({ ...options, body: structuredClone(firstBody) } as never);
+  await first.text();
+  leg = 2;
+  const second = await handleComboChat({ ...options, body: structuredClone(secondBody) } as never);
+  await second.text();
+
+  assert.deepEqual(attempts, [
+    { leg: 1, model: "cx/gpt-5.6-sol-medium", connectionId: null },
+    { leg: 2, model: "cx/gpt-5.6-sol-medium", connectionId: "runtime-owner" },
+  ]);
 });
 
 test.after(() => resetDbInstance());
