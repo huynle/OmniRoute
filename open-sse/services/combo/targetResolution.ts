@@ -93,6 +93,7 @@ import {
 import { applyRequestTagRouting } from "./autoStrategy.ts";
 import { orderByJevStrategy } from "./jevPipeline.ts";
 import { getStrategyTraits, type StrategyTraits } from "./strategyRegistry.ts";
+import { requestToolResultIds, type ToolContinuationOwner } from "./toolContinuationOwner.ts";
 import type {
   ComboCollectionLike,
   ComboLike,
@@ -131,6 +132,7 @@ export interface ResolveComboTargetPipelineDeps {
   hiddenModelsByProvider?: HiddenModelsByProvider;
   /** #15276: decision-trace id so jev can record holds before the attempt loop. */
   traceInvocationId?: string | null;
+  toolContinuationOwner?: ToolContinuationOwner | null;
 }
 
 export interface ResolvedComboTargetPipeline {
@@ -419,15 +421,23 @@ function logTargetPoolSize(
  */
 async function dispatchSmartPipeline(
   deps: ResolveComboTargetPipelineDeps,
-  availableModels: readonly string[]
+  availableTargets: readonly ResolvedComboTarget[]
 ): Promise<Response | null> {
   const { body, combo, strategy, config, settings, signal, log } = deps;
   if (!getStrategyTraits(strategy).smartPipeline) return null;
+  const usesClientToolProtocol =
+    !!deps.toolContinuationOwner ||
+    requestToolResultIds(body).length > 0 ||
+    (Array.isArray(body.tools) && body.tools.length > 0 && body.tool_choice !== "none");
+  // The smart pipeline buffers stage text and cannot preserve structured tool
+  // calls. Tool turns therefore use the common connection-aware attempt path.
+  if (usesClientToolProtocol) return null;
   // The smart pipeline dispatches model strings, not concrete accounts.
   if (Object.keys(parseAutoConfig(combo, []).accountPreferences).length > 0) return null;
   const autoParsed = parseAutoPrefix(combo.name);
   const autoVariant = autoParsed.valid ? autoParsed.variant : undefined;
   if (autoVariant !== "smart" && !config.pipeline_enabled) return null;
+  const availableModels = [...new Set(availableTargets.map((target) => target.modelStr))];
   try {
     const pipelineRaw = await handlePipelineCombo({
       body,
@@ -1000,10 +1010,7 @@ export async function resolveComboTargetPipeline(
 
   logTargetPoolSize(strategy, allCombos, orderedTargets, stickyWeightedKey, log);
 
-  const pipelineResponse = await dispatchSmartPipeline(
-    deps,
-    orderedTargets.map((target) => target.modelStr)
-  );
+  const pipelineResponse = await dispatchSmartPipeline(deps, orderedTargets);
   if (pipelineResponse) return { earlyResponse: pipelineResponse };
 
   const ordering = await orderByStrategy(deps, orderedTargets, expansionExclusions);

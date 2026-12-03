@@ -111,6 +111,17 @@ function responseToolCallIds(body: JsonRecord): string[] {
   return [...new Set(ids)];
 }
 
+function completesStreamingResponse(body: JsonRecord): boolean {
+  const choices = Array.isArray(body.choices) ? body.choices : [];
+  if (choices.some((choice) => typeof record(choice)?.finish_reason === "string")) {
+    return true;
+  }
+  if (body.type === "message_delta") {
+    return typeof record(body.delta)?.stop_reason === "string";
+  }
+  return body.type === "response.completed";
+}
+
 export function requestToolResultIds(body: JsonRecord): string[] {
   const ids: string[] = [];
   const messages = Array.isArray(body.messages) ? body.messages : [];
@@ -202,6 +213,7 @@ export async function recordToolContinuationOutcome(args: {
   connectionId: string | null;
 }): Promise<Response> {
   if (!args.scope || !args.connectionId) return args.response;
+  if (!args.response.ok) return args.response;
   const connection = await currentConnectionBinding(args.connectionId);
   const ownerKey = key(args.scope, args.comboName);
   const matchedOwner = getToolContinuationOwner({
@@ -252,11 +264,10 @@ export async function recordToolContinuationOutcome(args: {
         const data = line.startsWith("data:") ? line.slice(5).trim() : "";
         if (!data || data === "[DONE]") continue;
         try {
-          const found = responseToolCallIds(record(JSON.parse(data)) ?? {});
-          if (found.length > 0) {
-            ids.push(...found);
-            save([...new Set(ids)]);
-          }
+          const event = record(JSON.parse(data)) ?? {};
+          const found = responseToolCallIds(event);
+          if (found.length > 0) ids.push(...found);
+          if (completesStreamingResponse(event)) save([...new Set(ids)]);
         } catch {
           // A partial or non-JSON SSE field carries no ownership information.
         }
@@ -270,7 +281,6 @@ export async function recordToolContinuationOutcome(args: {
         },
         flush() {
           scan(decoder.decode(), true);
-          save(ids);
         },
       })
     );

@@ -14,6 +14,7 @@
  */
 import { cloneForQuality } from "./preContentTransportFailure.ts";
 import { getCachedProviderPoolConnections } from "../providerConnectionPool.ts";
+import { getCachedProviderConnectionById } from "../../../src/lib/db/readCache.ts";
 import { getCircuitBreaker } from "../../../src/shared/utils/circuitBreaker";
 import { fisherYatesShuffle, getNextFromDeck } from "../../../src/shared/utils/shuffleDeck";
 import { handleFusionChat, type FusionTuning } from "../fusion.ts";
@@ -42,10 +43,14 @@ import { buildFusionHandleSingleModel, extractFusionPanelSpec } from "./fusionPa
 import { expandTargetsForAllStrategies } from "./connectionAwareExpansion.ts";
 import { buildAllTargetsCoolingDownResponse, type PreDispatchExclusion } from "./pinRecovery.ts";
 import {
+  applyToolContinuationOwner,
   recordToolContinuationOutcome,
   type ToolContinuationOwner,
   type ToolContinuationScope,
 } from "./toolContinuationOwner.ts";
+import { requiresUnsupportedAgyAcpToolChoice } from "./executeTargetGates.ts";
+import { isAgyAcpTransport } from "../antigravityAgyAcpTransportFlag.ts";
+import { expandForcedToolChoiceConnections } from "./forcedToolChoiceConnections.ts";
 import {
   expandComboSystemPromptIfPresent,
   resolveTargetFingerprint,
@@ -839,6 +844,8 @@ type PipelineDispatchArgs = {
   handleSingleModelWithTimeout: HandleSingleModel;
   log: ComboLogger;
   hiddenModelsByProvider?: HiddenModelsByProvider;
+  continuationScope?: ToolContinuationScope | null;
+  toolContinuationOwner?: ToolContinuationOwner | null;
 };
 
 /** Dispatch a configured pipeline through the shared target compatibility checks. */
@@ -854,6 +861,8 @@ export async function tryPipelineDispatch(args: PipelineDispatchArgs): Promise<R
     handleSingleModelWithTimeout,
     log,
     hiddenModelsByProvider,
+    continuationScope,
+    toolContinuationOwner,
   } = args;
   if (getStrategyTraits(strategy).dispatchPrelude !== "pipeline") return null;
   const resolvedTargets = resolveComboTargets(
@@ -879,11 +888,37 @@ export async function tryPipelineDispatch(args: PipelineDispatchArgs): Promise<R
     const coolingDown = buildAllTargetsCoolingDownResponse(expansionExclusions);
     if (coolingDown) return coolingDown;
   }
+  let eligibleTargets = await expandForcedToolChoiceConnections(
+    expanded,
+    body,
+    apiKeyAllowedConnections ?? null
+  );
+  if (toolContinuationOwner) {
+    eligibleTargets = applyToolContinuationOwner(eligibleTargets, toolContinuationOwner);
+    if (eligibleTargets.length === 0) {
+      return errorResponse(
+        409,
+        "The pipeline target that emitted this tool call is no longer configured."
+      );
+    }
+  }
+  if (requiresUnsupportedAgyAcpToolChoice(body)) {
+    const compatibleTargets: typeof eligibleTargets = [];
+    for (const target of eligibleTargets) {
+      if (!target.connectionId) {
+        compatibleTargets.push(target);
+        continue;
+      }
+      const connection = await getCachedProviderConnectionById(target.connectionId);
+      if (!isAgyAcpTransport(connection?.providerSpecificData)) compatibleTargets.push(target);
+    }
+    eligibleTargets = compatibleTargets;
+  }
   // Pipeline: each stage is one step. If a step expanded to multiple connections,
-  // keep the first healthy connection for that stage.
+  // keep the first compatible healthy connection for that stage.
   const seenSteps = new Set<string>();
-  const pipelineTargets: typeof expanded = [];
-  for (const target of expanded) {
+  let pipelineTargets: typeof expanded = [];
+  for (const target of eligibleTargets) {
     const key = target.stepId ?? target.modelStr;
     if (!seenSteps.has(key)) {
       seenSteps.add(key);
@@ -894,13 +929,33 @@ export async function tryPipelineDispatch(args: PipelineDispatchArgs): Promise<R
     target,
     prompt: target.prompt,
   }));
+  const trackedHandleSingleModel: HandleSingleModel = async (stepBody, modelStr, target) => {
+    const response = await handleSingleModelWithTimeout(stepBody, modelStr, target);
+    if (!continuationScope) return response;
+    const resolvedTarget =
+      target && "provider" in target && "connectionId" in target ? target : null;
+    const selectedConnectionId =
+      response.headers.get("X-OmniRoute-Selected-Connection-Id") ||
+      response.headers.get("x-omniroute-selected-connection-id") ||
+      resolvedTarget?.connectionId ||
+      null;
+    return recordToolContinuationOutcome({
+      scope: continuationScope,
+      comboName: combo.name,
+      body: stepBody,
+      response,
+      modelStr,
+      provider: resolvedTarget?.provider || parseModel(modelStr).provider || "unknown",
+      connectionId: selectedConnectionId,
+    });
+  };
   const agenticConfig = (combo.config as Record<string, unknown> | null | undefined)
     ?.agenticOrchestration as AgenticOrchestrationConfig | undefined;
   if (agenticConfig?.enabled) {
     return handleAgenticPipelineChat({
       body,
       steps: pipelineSteps,
-      handleSingleModel: handleSingleModelWithTimeout,
+      handleSingleModel: trackedHandleSingleModel,
       log,
       comboName: combo.name,
       config: agenticConfig,
@@ -909,7 +964,7 @@ export async function tryPipelineDispatch(args: PipelineDispatchArgs): Promise<R
   return handlePipelineChat({
     body,
     steps: pipelineSteps,
-    handleSingleModel: handleSingleModelWithTimeout,
+    handleSingleModel: trackedHandleSingleModel,
     log,
     comboName: combo.name,
     maxRetries: config.maxRetries ?? 0,

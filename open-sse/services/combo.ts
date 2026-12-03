@@ -124,7 +124,6 @@ import {
   requestToolResultIds,
 } from "./combo/toolContinuationOwner.ts";
 import { waitForCooldownAwareRetry } from "../../src/sse/services/cooldownAwareRetry.ts";
-import { isAgyAcpTransport } from "./antigravityAgyAcpTransportFlag.ts";
 import {
   pinIsDurablyUnhealthy,
   tryFusionDispatch,
@@ -174,10 +173,8 @@ import {
   resolveHeldTruncatedResponse,
   type HeldTruncatedState,
 } from "./combo/truncatedStreamFailover.ts";
-import {
-  evaluateExecuteTargetGates,
-  requiresUnsupportedAgyAcpToolChoice,
-} from "./combo/executeTargetGates.ts";
+import { evaluateExecuteTargetGates } from "./combo/executeTargetGates.ts";
+import { expandForcedToolChoiceConnections } from "./combo/forcedToolChoiceConnections.ts";
 import { executeTargetAttempt } from "./combo/executeTargetAttempt.ts";
 import type { AttemptLoopDeps, AttemptLoopState } from "./combo/attemptLoopTypes.ts";
 import { clearStaleLKGP } from "./combo/staleLkgpClear.ts";
@@ -813,51 +810,6 @@ function projectComboChatOptions(
   return { ...options, combo: projected.combo, allCombos: projected.allCombos };
 }
 
-async function expandForcedToolChoiceConnections(
-  targets: ResolvedComboTarget[],
-  body: Record<string, unknown>,
-  apiKeyAllowedConnections: string[] | null
-): Promise<ResolvedComboTarget[]> {
-  if (!requiresUnsupportedAgyAcpToolChoice(body)) return targets;
-  const pools = new Map<string, Array<Record<string, unknown>>>();
-
-  return (
-    await Promise.all(
-      targets.map(async (target) => {
-        if (target.connectionId) return [target];
-        let connections = pools.get(target.provider);
-        if (!connections) {
-          connections = (await getCachedProviderPoolConnections({
-            provider: target.provider,
-            isActive: true,
-          })) as Array<Record<string, unknown>>;
-          pools.set(target.provider, connections);
-        }
-        if (!connections.some((connection) => isAgyAcpTransport(connection.providerSpecificData))) {
-          return [target];
-        }
-        const eligibleIds = connections
-          .map((connection) => (typeof connection.id === "string" ? connection.id : ""))
-          .filter(
-            (connectionId) =>
-              connectionId.length > 0 &&
-              (!apiKeyAllowedConnections?.length ||
-                apiKeyAllowedConnections.includes(connectionId)) &&
-              (!target.allowedConnectionIds?.length ||
-                target.allowedConnectionIds.includes(connectionId))
-          );
-        if (eligibleIds.length === 0) return [target];
-        return eligibleIds.map((connectionId) => ({
-          ...target,
-          connectionId,
-          allowedConnectionIds: [connectionId],
-          executionKey: `${target.executionKey}@${connectionId}`,
-        }));
-      })
-    )
-  ).flat();
-}
-
 /**
  * #10681 egress: every combo response carries the opaque trace id in an
  * `X-OmniRoute-Combo-Trace` header so a post-incident lookup of the ordered
@@ -1075,21 +1027,22 @@ async function handleComboChatInner({
     return response;
   }
 
-  const pipelineDispatch =
-    hasAccountPreferences || usesClientToolProtocol
-      ? null
-      : await tryPipelineDispatch({
-          body,
-          combo,
-          config,
-          strategy,
-          settings,
-          apiKeyAllowedConnections,
-          allCombos,
-          handleSingleModelWithTimeout,
-          log,
-          hiddenModelsByProvider,
-        });
+  const pipelineDispatch = hasAccountPreferences
+    ? null
+    : await tryPipelineDispatch({
+        body,
+        combo,
+        config,
+        strategy,
+        settings,
+        apiKeyAllowedConnections,
+        allCombos,
+        handleSingleModelWithTimeout,
+        log,
+        hiddenModelsByProvider,
+        continuationScope,
+        toolContinuationOwner: activeToolContinuationOwner,
+      });
   if (pipelineDispatch) return pipelineDispatch;
   const runtimeUnitDispatch = usesClientToolProtocol
     ? null
@@ -1200,6 +1153,7 @@ async function handleComboChatInner({
     buildAutoCandidates,
     hiddenModelsByProvider,
     traceInvocationId,
+    toolContinuationOwner: activeToolContinuationOwner,
   });
   if ("earlyResponse" in targetResolution) return targetResolution.earlyResponse;
   const { stickyWeightedLimit, getWeightedStepKeyForTarget, preScreenMap, compatRejectedTargets } =
