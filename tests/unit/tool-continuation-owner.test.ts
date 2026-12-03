@@ -89,7 +89,7 @@ test("records a streaming tool call before the client submits its result", async
   );
 });
 
-test("records a streamed tool call before EOF so an immediate continuation can resolve", async () => {
+test("records a complete streamed tool batch before EOF", async () => {
   const encoder = new TextEncoder();
   let source: ReadableStreamDefaultController<Uint8Array> | null = null;
   const response = new Response(
@@ -139,92 +139,170 @@ test("records a streamed tool call before EOF so an immediate continuation can r
       scope,
       comboName,
       body: resultBody("call-before-eof"),
+    }),
+    null
+  );
+  source?.enqueue(
+    encoder.encode(
+      `data: ${JSON.stringify({
+        choices: [{ delta: {}, finish_reason: "tool_calls" }],
+      })}\n\n`
+    )
+  );
+  await reader.read();
+
+  assert.equal(
+    getToolContinuationOwner({
+      scope,
+      comboName,
+      body: resultBody("call-before-eof"),
     })?.connectionId,
     "cx-stream"
   );
   await reader.cancel();
 });
 
-test("records Anthropic and Responses streaming tool-call events", async () => {
-  const fixtures = [
-    {
-      id: "call-anthropic-stream",
-      event: {
-        type: "content_block_start",
-        content_block: {
-          type: "tool_use",
-          id: "call-anthropic-stream",
-          name: "lookup_code",
-          input: {},
-        },
-      },
-      request: {
-        messages: [
-          {
-            role: "user",
-            content: [
+for (const fixture of [
+  {
+    name: "OpenAI",
+    added: (id: string, index: number) => ({
+      choices: [
+        {
+          delta: {
+            tool_calls: [
               {
-                type: "tool_result",
-                tool_use_id: "call-anthropic-stream",
-                content: "done",
+                index,
+                id,
+                type: "function",
+                function: { name: "lookup_code", arguments: "{}" },
               },
             ],
           },
-        ],
-      },
-    },
-    {
-      id: "call-responses-stream",
-      event: {
-        type: "response.output_item.added",
-        output_index: 0,
-        item: {
-          type: "function_call",
-          id: "fc_responses_stream",
-          call_id: "call-responses-stream",
-          name: "lookup_code",
-          arguments: "{}",
         },
+      ],
+    }),
+    terminal: { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+    request: (ids: string[]) => ({
+      messages: ids.map((id) => ({ role: "tool", tool_call_id: id, content: "done" })),
+    }),
+  },
+  {
+    name: "Anthropic",
+    added: (id: string, index: number) => ({
+      type: "content_block_start",
+      index,
+      content_block: { type: "tool_use", id, name: "lookup_code", input: {} },
+    }),
+    terminal: { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
+    request: (ids: string[]) => ({
+      messages: [
+        {
+          role: "user",
+          content: ids.map((id) => ({ type: "tool_result", tool_use_id: id, content: "done" })),
+        },
+      ],
+    }),
+  },
+  {
+    name: "Responses",
+    added: (id: string, index: number) => ({
+      type: "response.output_item.added",
+      output_index: index,
+      item: {
+        type: "function_call",
+        id: `item_${index}`,
+        call_id: id,
+        name: "lookup_code",
+        arguments: "{}",
       },
-      request: {
-        input: [
-          {
-            type: "function_call_output",
-            call_id: "call-responses-stream",
-            output: "done",
-          },
-        ],
-      },
-    },
-  ];
-
-  for (const fixture of fixtures) {
-    clearToolContinuationOwnersForTests();
+    }),
+    terminal: { type: "response.completed", response: { status: "completed", output: [] } },
+    request: (ids: string[]) => ({
+      input: ids.map((id) => ({ type: "function_call_output", call_id: id, output: "done" })),
+    }),
+  },
+] as const) {
+  test(`${fixture.name} parallel tool streams publish only the complete batch`, async () => {
+    const encoder = new TextEncoder();
+    let source: ReadableStreamDefaultController<Uint8Array> | null = null;
     const response = new Response(
-      `event: ${fixture.event.type}\ndata: ${JSON.stringify(fixture.event)}\n\ndata: [DONE]\n\n`,
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          source = controller;
+        },
+      }),
       { headers: { "Content-Type": "text/event-stream" } }
     );
     const tracked = await recordToolContinuationOutcome({
       scope,
       comboName,
-      body: { messages: [{ role: "user", content: "use tools" }] },
+      body: { messages: [{ role: "user", content: "use parallel tools" }] },
       response,
       modelStr: "cx/gpt-5.6-sol-medium",
       provider: "codex",
-      connectionId: "cx-stream",
+      connectionId: "cx-parallel",
     });
-    await tracked.text();
+    const reader = tracked.body?.getReader();
+    assert.ok(reader);
+    const ids = [`${fixture.name}-A`, `${fixture.name}-B`];
 
-    assert.deepEqual(
-      getToolContinuationOwner({
-        scope,
-        comboName,
-        body: fixture.request,
-      })?.toolCallIds,
-      [fixture.id]
+    source?.enqueue(encoder.encode(`data: ${JSON.stringify(fixture.added(ids[0], 0))}\n\n`));
+    await reader.read();
+    assert.equal(
+      getToolContinuationOwner({ scope, comboName, body: fixture.request([ids[0]]) }),
+      null
     );
-  }
-});
+
+    source?.enqueue(encoder.encode(`data: ${JSON.stringify(fixture.added(ids[1], 1))}\n\n`));
+    await reader.read();
+    assert.equal(
+      getToolContinuationOwner({ scope, comboName, body: fixture.request([ids[0]]) }),
+      null
+    );
+
+    source?.enqueue(encoder.encode(`data: ${JSON.stringify(fixture.terminal)}\n\n`));
+    await reader.read();
+    assert.deepEqual(
+      getToolContinuationOwner({ scope, comboName, body: fixture.request(ids) })?.toolCallIds,
+      ids
+    );
+    assert.equal(
+      getToolContinuationOwner({ scope, comboName, body: fixture.request([ids[0]]) }),
+      null
+    );
+    await reader.cancel();
+  });
+
+  test(`${fixture.name} cancellation before its tool terminal publishes no partial batch`, async () => {
+    const encoder = new TextEncoder();
+    let source: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          source = controller;
+        },
+      }),
+      { headers: { "Content-Type": "text/event-stream" } }
+    );
+    const tracked = await recordToolContinuationOutcome({
+      scope,
+      comboName,
+      body: { messages: [{ role: "user", content: "use parallel tools" }] },
+      response,
+      modelStr: "cx/gpt-5.6-sol-medium",
+      provider: "codex",
+      connectionId: "cx-cancelled",
+    });
+    const reader = tracked.body?.getReader();
+    assert.ok(reader);
+    const id = `${fixture.name}-cancelled`;
+    source?.enqueue(encoder.encode(`data: ${JSON.stringify(fixture.added(id, 0))}\n\n`));
+    await reader.read();
+    await reader.cancel();
+
+    assert.equal(getToolContinuationOwner({ scope, comboName, body: fixture.request([id]) }), null);
+  });
+}
 
 async function recordJson(args: {
   scope: { ownerId: string; conversationId: string };

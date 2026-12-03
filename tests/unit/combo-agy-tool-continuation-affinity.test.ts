@@ -8,7 +8,11 @@ import {
   recordToolContinuationOutcome,
 } from "../../open-sse/services/combo/toolContinuationOwner.ts";
 import { resetDbInstance } from "../../src/lib/db/core.ts";
-import { createProviderConnection, updateProviderConnection } from "../../src/lib/db/providers.ts";
+import {
+  createProviderConnection,
+  getProviderConnectionById,
+  updateProviderConnection,
+} from "../../src/lib/db/providers.ts";
 
 const log = { debug() {}, error() {}, info() {}, warn() {} };
 const scope = { ownerId: "key-live-opencode", conversationId: "conv-live-opencode" };
@@ -603,6 +607,14 @@ test("fusion tool continuation keeps its configured judge and exact connection",
 
   const first = await handleComboChat({ ...options, body: structuredClone(firstBody) } as never);
   await first.text();
+  assert.equal(
+    getToolContinuationOwner({
+      scope: fusionScope,
+      comboName: combo.name,
+      body: structuredClone(secondBody),
+    })?.connectionId,
+    "cx-fusion-owner"
+  );
   leg = 2;
   const second = await handleComboChat({ ...options, body: structuredClone(secondBody) } as never);
   await second.text();
@@ -617,15 +629,53 @@ test("fusion tool continuation keeps its configured judge and exact connection",
   ]);
 });
 
-for (const fixture of [
-  {
-    name: "pipeline",
-    combo: {
-      name: "team-coding-pipeline-tools",
-      strategy: "pipeline",
-      models: [{ model: "cx/gpt-5.6-sol-medium" }, { model: "claude/claude-sonnet" }],
+test("failed fusion continuation retains ownership for an identical retry", async () => {
+  const retryScope = { ownerId: "key-fusion-retry", conversationId: "conv-fusion-retry" };
+  const combo = {
+    name: "team-coding-fusion-retry",
+    strategy: "fusion",
+    config: { judgeModel: "cx/gpt-5.6-sol-medium" },
+    models: [{ model: "claude/claude-sonnet" }],
+  };
+  const attempts: Array<{ leg: number; connectionId: string | null }> = [];
+  let leg = 1;
+  const options = {
+    combo,
+    handleSingleModel: async (
+      _body: Record<string, unknown>,
+      _model: string,
+      target?: { connectionId?: string | null }
+    ) => {
+      attempts.push({ leg, connectionId: target?.connectionId ?? null });
+      if (leg === 2) return Response.json({ error: { message: "busy" } }, { status: 503 });
+      const response = leg === 1 ? toolUseResponse() : finalResponse();
+      response.headers.set("X-OmniRoute-Selected-Connection-Id", "cx-fusion-retry-owner");
+      return response;
     },
-  },
+    isModelAvailable: async () => true,
+    log,
+    continuationScope: retryScope,
+  };
+  const first = await handleComboChat({ ...options, body: structuredClone(firstBody) } as never);
+  await first.text();
+
+  leg = 2;
+  const failed = await handleComboChat({ ...options, body: structuredClone(secondBody) } as never);
+  assert.equal(failed.status, 503);
+
+  leg = 3;
+  const retried = await handleComboChat({ ...options, body: structuredClone(secondBody) } as never);
+  assert.equal(retried.status, 200);
+  await retried.text();
+
+  assert.deepEqual(attempts, [
+    { leg: 1, connectionId: null },
+    { leg: 2, connectionId: "cx-fusion-retry-owner" },
+    { leg: 3, connectionId: "cx-fusion-retry-owner" },
+  ]);
+});
+
+for (const fixture of [
   {
     name: "chaos",
     combo: {
@@ -678,6 +728,182 @@ for (const fixture of [
     ]);
   });
 }
+
+test("pipeline preserves its sequential contract and resumes only its final tool owner", async () => {
+  const pipelineScope = { ownerId: "key-pipeline", conversationId: "conv-pipeline" };
+  const combo = {
+    name: "team-coding-pipeline-tools",
+    strategy: "pipeline",
+    models: [{ model: "p/a" }, { model: "p/b" }],
+  };
+  const attempts: Array<{ leg: number; model: string; connectionId: string | null }> = [];
+  let leg = 1;
+  const options = {
+    combo,
+    handleSingleModel: async (
+      _body: Record<string, unknown>,
+      model: string,
+      target?: { connectionId?: string | null }
+    ) => {
+      attempts.push({ leg, model, connectionId: target?.connectionId ?? null });
+      if (leg === 1 && model === "p/a") {
+        return Response.json({
+          choices: [{ message: { role: "assistant", content: "analysis from a" } }],
+        });
+      }
+      const response = leg === 1 ? toolUseResponse() : finalResponse();
+      response.headers.set("X-OmniRoute-Selected-Connection-Id", "pipeline-final-owner");
+      return response;
+    },
+    isModelAvailable: async () => true,
+    log,
+    continuationScope: pipelineScope,
+  };
+  const first = await handleComboChat({ ...options, body: structuredClone(firstBody) } as never);
+  await first.text();
+  leg = 2;
+  const second = await handleComboChat({ ...options, body: structuredClone(secondBody) } as never);
+  await second.text();
+
+  assert.deepEqual(attempts, [
+    { leg: 1, model: "p/a", connectionId: null },
+    { leg: 1, model: "p/b", connectionId: null },
+    { leg: 2, model: "p/b", connectionId: "pipeline-final-owner" },
+  ]);
+});
+
+test("smart pipeline continuation bypasses stage replay and resumes its exact owner", async () => {
+  const smartScope = { ownerId: "key-smart-owner", conversationId: "conv-smart-owner" };
+  const ownerConnection = await createProviderConnection({
+    provider: "codex",
+    name: "Smart pipeline owner",
+    isActive: true,
+    testStatus: "active",
+  });
+  const combo = {
+    name: "auto/smart",
+    strategy: "auto",
+    config: { pipeline_enabled: true, skip_pipeline_for_tokens_under: 0 },
+    models: [{ model: "cx/gpt-5.6-sol-medium", providerId: "codex" }],
+  };
+  const attempts: Array<{ model: string; connectionId: string | null }> = [];
+  let leg = 1;
+  const options = {
+    combo,
+    handleSingleModel: async (
+      _body: Record<string, unknown>,
+      model: string,
+      target?: {
+        connectionId?: string | null;
+      }
+    ) => {
+      attempts.push({ model, connectionId: target?.connectionId ?? null });
+      const result = leg === 1 ? toolUseResponse() : finalResponse();
+      result.headers.set("X-OmniRoute-Selected-Connection-Id", ownerConnection.id);
+      return result;
+    },
+    isModelAvailable: async () => true,
+    log,
+    sourceFormat: "claude",
+    continuationScope: smartScope,
+  };
+
+  const first = await handleComboChat({ ...options, body: structuredClone(firstBody) } as never);
+  await first.text();
+  leg = 2;
+  const response = await handleComboChat({
+    ...options,
+    body: structuredClone(secondBody),
+  } as never);
+  assert.equal(response.status, 200, await response.clone().text());
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0]?.model, "cx/gpt-5.6-sol-medium");
+  assert.deepEqual(attempts[1], {
+    model: "cx/gpt-5.6-sol-medium",
+    connectionId: ownerConnection.id,
+  });
+});
+
+test("smart pipeline forced tools exclude ACP after unpinned connection expansion", async () => {
+  const acp = await createProviderConnection({
+    provider: "antigravity",
+    name: "Smart pipeline ACP",
+    isActive: true,
+    testStatus: "active",
+    providerSpecificData: { transport: "agy-acp" },
+  });
+  await createProviderConnection({
+    provider: "antigravity",
+    name: "Smart pipeline direct",
+    isActive: true,
+    testStatus: "active",
+    providerSpecificData: {},
+  });
+  const dispatchedConnections: Array<string | null> = [];
+  const response = await handleComboChat({
+    body: {
+      ...structuredClone(firstBody),
+      tool_choice: "required",
+      messages: [
+        {
+          role: "user",
+          content:
+            "Analyze this substantial coding task, inspect all relevant implementation details, and use the required tool before producing the final answer.",
+        },
+      ],
+    },
+    combo: {
+      name: "auto/smart",
+      strategy: "auto",
+      config: { pipeline_enabled: true, skip_pipeline_for_tokens_under: 0 },
+      models: [{ model: "antigravity/gemini-4-neon-medium" }],
+    },
+    handleSingleModel: async (_stageBody, _model, target) => {
+      dispatchedConnections.push(target?.connectionId ?? null);
+      const toolResponse = Response.json({
+        choices: [
+          {
+            message: {
+              role: "assistant",
+              content: null,
+              tool_calls: [
+                {
+                  id: toolCallId,
+                  type: "function",
+                  function: { name: "lookup_code", arguments: '{"key":"fresh-neon"}' },
+                },
+              ],
+            },
+            finish_reason: "tool_calls",
+          },
+        ],
+      });
+      if (target?.connectionId) {
+        toolResponse.headers.set("X-OmniRoute-Selected-Connection-Id", target.connectionId);
+      }
+      return toolResponse;
+    },
+    isModelAvailable: async () => true,
+    log,
+    sourceFormat: "openai",
+    continuationScope: {
+      ownerId: "key-smart-forced",
+      conversationId: "conv-smart-forced",
+    },
+  } as never);
+  assert.equal(response.status, 200);
+  assert.ok(dispatchedConnections.length > 0);
+  assert.equal(dispatchedConnections.length, 1, JSON.stringify(dispatchedConnections));
+  for (const connectionId of dispatchedConnections) {
+    assert.ok(connectionId);
+    const connection = await getProviderConnectionById(connectionId);
+    assert.notEqual(
+      (connection?.providerSpecificData as { transport?: string } | undefined)?.transport,
+      "agy-acp"
+    );
+  }
+  assert.ok(!dispatchedConnections.includes(acp.id));
+});
 
 test("execute-mode combo refs flatten into the ownership-aware path for tool requests", async () => {
   const runtimeScope = { ownerId: "key-runtime-unit", conversationId: "conv-runtime-unit" };
