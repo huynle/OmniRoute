@@ -354,6 +354,19 @@ function handle(message) {
         },
       },
     });
+    // Live agy 1.5.x often finishes a prompt without any usage block.
+    if (scenario === "no-usage") {
+      return send({ id: message.id, result: { stopReason: "end_turn" } });
+    }
+    if (scenario === "large-usage") {
+      return send({
+        id: message.id,
+        result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 100000, cachedReadTokens: 20000, outputTokens: 7, totalTokens: 120007 },
+        },
+      });
+    }
     return send({
       id: message.id,
       result: {

@@ -117,7 +117,19 @@ export type AgyAcpExecuteInput = {
 export async function executeAgyAcpTransport(input: AgyAcpExecuteInput) {
   const connectionId =
     typeof input.credentials.connectionId === "string" ? input.credentials.connectionId : "";
-  const meta = { url: "agy-acp://stdio", headers: {}, transformedBody: { model: input.model } };
+  const body =
+    input.body && typeof input.body === "object" && !Array.isArray(input.body)
+      ? (input.body as JsonRecord)
+      : {};
+  // chatCore reads `transformedBody` as the body sent upstream: usage estimation and the
+  // provider-usage plausibility check both size the prompt from it. agy receives this whole
+  // (already compressed) OpenAI body, so report it rather than a `{ model }` stub, which
+  // made every estimate tools-only and clobbered real agy usage as implausible.
+  const meta = {
+    url: "agy-acp://stdio",
+    headers: {},
+    transformedBody: { ...body, model: input.model },
+  };
   let response: Response;
   try {
     if (!connectionId) {
@@ -137,10 +149,7 @@ export async function executeAgyAcpTransport(input: AgyAcpExecuteInput) {
         conversationId: input.conversation?.conversationId || `ephemeral-${randomUUID()}`,
       },
       model: input.model,
-      body:
-        input.body && typeof input.body === "object" && !Array.isArray(input.body)
-          ? (input.body as JsonRecord)
-          : {},
+      body,
       stream: input.stream,
       signal: input.signal,
     });
