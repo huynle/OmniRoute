@@ -285,6 +285,7 @@ export const AGY_ACP_ERROR_CODES: readonly string[] = [
   "agy_acp_supervisor_disposed",
   "agy_acp_timeout",
   "agy_acp_tool_timeout",
+  "agy_acp_tools_unavailable",
   "agy_acp_turn_failed",
   "agy_acp_unsupported_content",
   "agy_acp_unsupported_parameter",

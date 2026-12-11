@@ -38,7 +38,20 @@ const sessionMcp = new Map();
 
 // Official agy connects session MCP servers and lists their tools once, when the
 // session is created or loaded, then reuses that listing for every prompt.
+let preloadMisses = 0;
 async function connectSessionMcp(sessionId, servers) {
+  // Like official agy when the MCP server misses its ~5 s preload deadline (2026-12-11): the
+  // session is created anyway, without the server's tools.
+  if (
+    servers[0] &&
+    (scenario === "mcp-preload-timeout" ||
+      (scenario === "mcp-preload-timeout-once" && preloadMisses === 0))
+  ) {
+    preloadMisses += 1;
+    log("mcp-tools.jsonl", { sessionId, preloadFailed: true });
+    sessionMcp.set(sessionId, { client: null, tools: [] });
+    return;
+  }
   const previous = sessionMcp.get(sessionId);
   if (previous && previous.client) previous.client.close();
   const server = servers[0];

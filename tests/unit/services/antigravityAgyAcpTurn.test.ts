@@ -57,6 +57,7 @@ function harness(script: Script, extra: Partial<Record<string, unknown>> = {}) {
   const binding: AgyAcpBrokerBinding = {
     mcpServer: {},
     setCatalog: () => {},
+    catalogListedAt: () => null,
     setTurn: (turn) => {
       brokerTurn = turn;
     },
@@ -497,6 +498,7 @@ function quotaHarness(script: Script, extra: Partial<Record<string, unknown>> = 
     binding: {
       mcpServer: {},
       setCatalog: () => {},
+      catalogListedAt: () => null,
       setTurn: () => {},
       clearTurn: () => {},
       revoke: () => {},

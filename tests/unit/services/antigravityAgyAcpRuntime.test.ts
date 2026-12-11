@@ -530,3 +530,44 @@ test("a streamed reasoning-only agy turn ends with an error frame, never a stop 
     )
   );
 });
+
+test("recreates the session once when agy did not load the client-tool server in time", async () => {
+  const { profileDir, runtime } = fixture(undefined, "mcp-preload-timeout-once");
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { messages: [{ role: "user", content: "hi" }], tools: [weatherTool] },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(sessionsCreated(profileDir), 2);
+  const promptFrames = prompts(profileDir);
+  assert.equal(promptFrames.length, 1);
+  assert.equal((promptFrames[0].params as JsonRecord).sessionId, "session-2");
+});
+
+test("fails fast with a retryable error when agy keeps missing the client-tool server", async () => {
+  const { profileDir, runtime } = fixture(undefined, "mcp-preload-timeout");
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { messages: [{ role: "user", content: "hi" }], tools: [weatherTool] },
+  });
+  assert.equal(response.status, 424);
+  assert.equal(((await json(response)).error as JsonRecord).code, "agy_acp_tools_unavailable");
+  assert.equal(sessionsCreated(profileDir), 2);
+  assert.equal(prompts(profileDir).length, 0, "never prompt a session without the client tools");
+});
+
+test("a tool-free request does not depend on the client-tool server listing", async () => {
+  const { profileDir, runtime } = fixture(undefined, "mcp-preload-timeout");
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { messages: [{ role: "user", content: "hi" }] },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(sessionsCreated(profileDir), 1);
+});

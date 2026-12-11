@@ -43,6 +43,8 @@ export type AgyAcpRuntimeOptions = AgyAcpSupervisorOptions & {
   toolTimeoutMs?: number;
   maxConversations?: number;
   streamHeaderHoldMs?: number;
+  /** Latest a session's client-tool listing may arrive and still count (see MCP_PRELOAD_DEADLINE_MS). */
+  mcpPreloadDeadlineMs?: number;
 };
 
 type ConversationSide = {
@@ -59,6 +61,14 @@ type ConversationSide = {
 const DEFAULT_MAX_CONVERSATIONS = 256;
 /** Longest a stream waits for its first event before sending 200 headers (see respondStream). */
 const STREAM_HEADER_HOLD_MS = 15_000;
+/**
+ * agy waits ~5 s for a session's MCP servers during session/new, then logs "Failed to preload
+ * the session's MCP servers: context deadline exceeded" and creates the session anyway, without
+ * those tools; ACP reports nothing (agy 1.5.x, 2026-12-11). The broker answers the listing from
+ * OmniRoute's own event loop, so a stalled loop misses that deadline. A listing later than this
+ * (kept under agy's deadline) or none at all means the model cannot call client tools.
+ */
+const MCP_PRELOAD_DEADLINE_MS = 4_000;
 
 /**
  * Local agy runtime failures (missing binary, crash, timeout, login) are
@@ -221,10 +231,7 @@ export class AgyAcpConnectionRuntime {
     side.binding.setCatalog(catalog);
     side.catalogKey = catalogKey;
 
-    // No systemPromptAppend: client instructions open the first user turn (see below).
-    const conversation = await this.registry.resolve(input.scope, {
-      mcpServers: [side.binding.mcpServer],
-    });
+    const conversation = await this.resolveWithClientTools(input.scope, side, catalog.length > 0);
     side.systemPromptAppend = validated.systemPromptAppend;
 
     const modelId = resolveAgyAcpModel(
@@ -274,6 +281,48 @@ export class AgyAcpConnectionRuntime {
     side.inputFingerprint = plan.inputFingerprint;
     turn.start();
     return turn;
+  }
+
+  /**
+   * Resolve the conversation's ACP session and make sure agy loaded the client-tool server when
+   * the request has client tools: a session created without it gets one fresh retry, then the
+   * request fails with a retryable error rather than prompting a model that has no tools.
+   */
+  private async resolveWithClientTools(
+    scope: AgyAcpConversationScope,
+    side: ConversationSide,
+    needsTools: boolean
+  ) {
+    // No systemPromptAppend: client instructions open the first user turn (see prepareTurn).
+    const options = { mcpServers: [side.binding.mcpServer] };
+    // Spawn and handshake first, so their time does not count against the preload deadline.
+    await this.supervisor.start();
+    const deadlineMs = this.options.mcpPreloadDeadlineMs ?? MCP_PRELOAD_DEADLINE_MS;
+    for (let attempt = 1; ; attempt += 1) {
+      const known = this.registry.get(scope);
+      const opensSession = !known || known.generation !== this.supervisor.generation;
+      const listedBefore = side.binding.catalogListedAt();
+      const startedAt = Date.now();
+      const conversation = await this.registry.resolve(scope, options);
+      if (!needsTools || !opensSession) return conversation;
+      const listedAt = side.binding.catalogListedAt();
+      const loaded =
+        listedAt !== null && listedAt !== listedBefore && listedAt - startedAt <= deadlineMs;
+      if (loaded) return conversation;
+      log.warn("agy session started without the client-tool server", {
+        attempt,
+        listedAfterMs: listedAt !== null && listedAt !== listedBefore ? listedAt - startedAt : null,
+      });
+      this.registry.delete(scope);
+      side.modelId = null;
+      if (attempt >= 2) {
+        throw new AgyAcpBridgeError(
+          "Antigravity ACP could not attach the client tools to its session",
+          "agy_acp_tools_unavailable",
+          502
+        );
+      }
+    }
   }
 
   private respond(turn: AgyAcpTurn, input: AgyAcpChatInput): Response | Promise<Response> {
