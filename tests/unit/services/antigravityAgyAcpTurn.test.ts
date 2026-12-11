@@ -13,7 +13,11 @@ type JsonRecord = Record<string, unknown>;
 type PromptOptions = {
   signal?: AbortSignal | null;
   onUpdate?: (update: JsonRecord) => void;
-  onPermission?: (toolCall: { rawInput?: unknown }) => boolean | Promise<boolean>;
+  onPermission?: (toolCall: {
+    title?: string;
+    kind?: string;
+    rawInput?: unknown;
+  }) => boolean | Promise<boolean>;
 };
 type Script = (ctx: {
   options: PromptOptions;
@@ -182,7 +186,7 @@ test("suspends on a batch, resumes with out-of-order results, and continues the 
 });
 
 test("denies permission for tool calls that are not a valid broker batch", async () => {
-  const { turn } = harness(async ({ options }) => {
+  const { turn } = harness(async ({ options, text }) => {
     assert.equal(await options.onPermission?.({ rawInput: { command: "rm -rf /" } }), false);
     assert.equal(
       await options.onPermission?.({
@@ -190,10 +194,113 @@ test("denies permission for tool calls that are not a valid broker batch", async
       }),
       false
     );
+    text("I could not run that.");
+    return { stopReason: "end_turn", usage: null };
+  });
+  turn.start();
+  const events = await collect(turn);
+  assert.equal(events.at(-1)?.type, "done");
+});
+
+function emptyTurnError(events: JsonRecord[]) {
+  const last = events.at(-1) as { type: string; error?: AgyAcpBridgeError } | undefined;
+  assert.equal(last?.type, "error", JSON.stringify(events));
+  assert.ok(last.error instanceof AgyAcpBridgeError);
+  return last.error;
+}
+
+test("a reasoning-only turn is a retryable bridge error, not a silent completion", async () => {
+  const { turn, cleared } = harness(async ({ thought }) => {
+    thought("Let me look at the project files.");
+    return { stopReason: "end_turn", usage: { inputTokens: 9, outputTokens: 5 } };
+  });
+  turn.start();
+  const events = await collect(turn);
+  assert.deepEqual(events[0], { type: "reasoning", text: "Let me look at the project files." });
+  const error = emptyTurnError(events);
+  assert.equal(error.code, "agy_acp_empty_turn");
+  assert.equal(error.status, 502);
+  assert.equal(turn.state, "failed");
+  assert.equal(cleared(), 1);
+});
+
+test("a turn whose tool attempt was denied and that then ends empty fails with the denial in detail", async () => {
+  const { turn } = harness(async ({ options, thought }) => {
+    thought("I will read the README.");
+    assert.equal(
+      await options.onPermission?.({
+        title: "read_file",
+        kind: "read",
+        rawInput: { path: "/secret/README" },
+      }),
+      false
+    );
+    return { stopReason: "end_turn", usage: null };
+  });
+  turn.start();
+  const error = emptyTurnError(await collect(turn));
+  assert.equal(error.code, "agy_acp_empty_turn");
+  assert.match(error.detail ?? "", /denied=1/);
+  assert.doesNotMatch(error.detail ?? "", /secret/);
+});
+
+test("an empty turn ending on a token cap or refusal keeps its own finish reason", async () => {
+  for (const stopReason of ["max_tokens", "refusal"]) {
+    const { turn } = harness(async ({ thought }) => {
+      thought("thinking");
+      return { stopReason, usage: null };
+    });
+    turn.start();
+    const events = await collect(turn);
+    assert.deepEqual(events.at(-1), { type: "done", stopReason, usage: null });
+  }
+});
+
+test("a continuation leg may end without text, unless a tool attempt was denied", async () => {
+  for (const deny of [false, true]) {
+    const { turn } = harness(async ({ options, broker }) => {
+      const rawInput = { calls: [{ name: "get_weather", arguments: { city: "Austin" } }] };
+      assert.equal(await options.onPermission?.({ rawInput }), true);
+      await broker().onCall("submit_tool_batch", rawInput);
+      if (deny) {
+        assert.equal(await options.onPermission?.({ rawInput: { command: "ls" } }), false);
+      }
+      return { stopReason: "end_turn", usage: null };
+    });
+    turn.start();
+    assert.equal((await collect(turn)).at(-1)?.type, "tool_calls");
+    turn.submitToolResults([{ toolCallId: "call_1", content: "sunny" }]);
+    const second = await collect(turn);
+    if (deny) assert.equal(emptyTurnError(second).code, "agy_acp_empty_turn");
+    else assert.deepEqual(second, [{ type: "done", stopReason: "end_turn", usage: null }]);
+  }
+});
+
+test("a denied permission is logged at warn level with metadata only", async (t) => {
+  const lines: string[] = [];
+  for (const level of ["log", "info", "warn", "error", "debug"] as const) {
+    t.mock.method(console, level, (...args: unknown[]) => {
+      lines.push(
+        `${level}: ${args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ")}`
+      );
+    });
+  }
+  const { turn } = harness(async ({ options, text }) => {
+    await options.onPermission?.({
+      title: "run_command",
+      kind: "execute",
+      rawInput: { command: "cat /secret-token" },
+    });
+    text("ok");
     return { stopReason: "end_turn", usage: null };
   });
   turn.start();
   await collect(turn);
+  const denied = lines.filter((line) => line.includes("permission denied"));
+  assert.equal(denied.length, 1, lines.join("\n"));
+  assert.match(denied[0], /^warn: /);
+  assert.match(denied[0], /run_command/);
+  assert.doesNotMatch(denied[0], /secret-token/);
 });
 
 test("returns an MCP error for an invalid batch so the model can retry, then fails after repeated misuse", async () => {
@@ -461,10 +568,13 @@ test("model output between retries means the chain belongs to another conversati
   let release: () => void = () => {};
   let think: () => void = () => {};
   const { turn, retry } = quotaHarness(
-    ({ thought }) =>
+    ({ thought, text }) =>
       new Promise((resolve) => {
         think = () => thought("working");
-        release = () => resolve({ stopReason: "end_turn", usage: null });
+        release = () => {
+          text("answer");
+          resolve({ stopReason: "end_turn", usage: null });
+        };
       })
   );
   turn.start();
@@ -476,16 +586,19 @@ test("model output between retries means the chain belongs to another conversati
   release();
   assert.deepEqual(
     (await events).map((e) => e.type),
-    ["reasoning", "done"]
+    ["reasoning", "text", "done"]
   );
 });
 
 test("ignores a retry chain that started before the turn, and non-quota retries", async () => {
   let release: () => void = () => {};
   const { turn, retry } = quotaHarness(
-    () =>
+    ({ text }) =>
       new Promise((resolve) => {
-        release = () => resolve({ stopReason: "end_turn", usage: null });
+        release = () => {
+          text("answer");
+          resolve({ stopReason: "end_turn", usage: null });
+        };
       })
   );
   turn.start();
@@ -497,7 +610,7 @@ test("ignores a retry chain that started before the turn, and non-quota retries"
   release();
   assert.deepEqual(
     (await events).map((e) => e.type),
-    ["done"]
+    ["text", "done"]
   );
 });
 
@@ -507,11 +620,14 @@ test("a turn waiting on client tools ignores retry signals", async () => {
     return { stopReason: "cancelled", usage: null };
   });
   // Drivers without onUpstreamRetry (older supervisors, other tests) keep working.
-  const plain = harness(async () => ({ stopReason: "end_turn", usage: null }));
+  const plain = harness(async ({ text }) => {
+    text("answer");
+    return { stopReason: "end_turn", usage: null };
+  });
   plain.turn.start();
   assert.deepEqual(
     (await collect(plain.turn)).map((e) => e.type),
-    ["done"]
+    ["text", "done"]
   );
   turn.start();
   turn.cancel();

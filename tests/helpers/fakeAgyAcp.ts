@@ -324,6 +324,18 @@ function handle(message) {
       textUpdate(params.sessionId, "Saved.");
       return send({ id: message.id, result: { stopReason: "end_turn", usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 } } });
     }
+    if (scenario === "reasoning-only") {
+      // Like official agy on 2026-12-11 after a denied tool attempt: a thought, then a normal
+      // end_turn with no message text.
+      send({
+        method: "session/update",
+        params: {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Let me look." } },
+        },
+      });
+      return send({ id: message.id, result: { stopReason: "end_turn", usage: { inputTokens: 5, outputTokens: 4, thoughtTokens: 4, totalTokens: 9 } } });
+    }
     if (scenario === "quota-429") {
       // Like official agy 1.5.19 on an exhausted quota: nothing over ACP, retry lines in its
       // own log file (named by pid under $HOME/.gemini/antigravity-cli/log), until cancelled.

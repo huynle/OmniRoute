@@ -76,6 +76,11 @@ const DEFAULT_MAX_INVALID_BATCHES = 3;
  * fails ~5 s in; letting it run means ~2 minutes of silence before a vague stall (2026-11-28).
  */
 const QUOTA_FAILED_ATTEMPTS = 2;
+/**
+ * Stop reasons that explain an answer without text on their own: the client gets the matching
+ * finish reason (length / content_filter). Any other stop with no text is an empty turn.
+ */
+const EXPLAINED_EMPTY_STOPS = new Set(["max_tokens", "max_turn_requests", "refusal"]);
 
 function asRecord(value: unknown): JsonRecord {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : {};
@@ -93,6 +98,21 @@ function continuationLost(): AgyAcpBridgeError {
     "agy_acp_continuation_lost",
     409
   );
+}
+
+/**
+ * agy ended the prompt normally without a word for the client: typically the model tried a tool
+ * the bridge denied (its client-tool server was not attached, 2026-12-11) and agy cancelled the
+ * cascade. Reported as a local 5xx so a combo moves on instead of relaying a silent end_turn.
+ */
+function emptyTurn(detail: string): AgyAcpBridgeError {
+  const error = new AgyAcpBridgeError(
+    "Antigravity ACP turn ended without a response",
+    "agy_acp_empty_turn",
+    502
+  );
+  error.detail = detail;
+  return error;
 }
 
 function defaultToolCallId(): string {
@@ -118,6 +138,11 @@ export class AgyAcpTurn {
   private failure: AgyAcpBridgeError | null = null;
   private invalidBatches = 0;
   private legActive = false;
+  /** Current leg (leg 1, or the leg after the latest tool results) produced visible text. */
+  private legHasText = false;
+  /** Tool permissions denied during the current leg. */
+  private legDenied = 0;
+  private continued = false;
   /** 429 retry chains first seen (attempt 1) while this turn was running with no model output. */
   private readonly quotaChains = new Set<string>();
   private stopRetryWatch: (() => void) | null = null;
@@ -159,16 +184,33 @@ export class AgyAcpTurn {
         onPermission: (toolCall) => {
           const approved = this.isOwnBatch(toolCall.rawInput);
           // Metadata only: tool arguments may carry user data.
-          log.debug(`permission ${approved ? "approved" : "denied"}`, {
-            title: toolCall.title,
-            kind: toolCall.kind,
-          });
+          const meta = { title: toolCall.title, kind: toolCall.kind, phase: this.phase };
+          if (approved) {
+            log.debug("permission approved", meta);
+          } else {
+            this.legDenied += 1;
+            // agy cancels the cascade after a denial; keep it visible in production logs.
+            log.warn("agy tool permission denied", meta);
+          }
           return approved;
         },
       })
       .then(
         (result) => {
           if (this.phase === "failed") return;
+          if (!this.legHasText && !EXPLAINED_EMPTY_STOPS.has(result.stopReason)) {
+            // A continuation leg may legitimately end quietly after its tools ran; a first leg
+            // (reasoning at most) or a leg whose tool attempt was denied may not.
+            if (!this.continued || this.legDenied > 0) {
+              const error = emptyTurn(
+                `stopReason=${result.stopReason || "none"} denied=${this.legDenied} ` +
+                  `leg=${this.continued ? "continuation" : "first"}`
+              );
+              log.warn("agy turn ended without a response; failing it", { detail: error.detail });
+              this.fail(error);
+              return;
+            }
+          }
           this.finish();
           this.phase = "done";
           this.push({ type: "done", stopReason: result.stopReason, usage: result.usage });
@@ -258,6 +300,9 @@ export class AgyAcpTurn {
     }
     this.phase = "running";
     this.quotaChains.clear();
+    this.continued = true;
+    this.legHasText = false;
+    this.legDenied = 0;
     for (const result of results) {
       continuation.acceptResult(result.toolCallId, result.content, this.continuationGeneration);
     }
@@ -386,8 +431,10 @@ export class AgyAcpTurn {
     const content = asRecord(update.content);
     const text = content.type === "text" && typeof content.text === "string" ? content.text : "";
     if (!text) return;
-    if (kind === "agent_message_chunk") this.push({ type: "text", text });
-    else if (kind === "agent_thought_chunk") this.push({ type: "reasoning", text });
+    if (kind === "agent_message_chunk") {
+      this.legHasText = true;
+      this.push({ type: "text", text });
+    } else if (kind === "agent_thought_chunk") this.push({ type: "reasoning", text });
   }
 
   private fail(error: AgyAcpBridgeError): void {
