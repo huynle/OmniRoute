@@ -496,3 +496,37 @@ test("changed client instructions open a fresh session that receives the new one
   assert.ok(String(blocks[0].text).includes("Be thorough."));
   assert.ok(!String(blocks[0].text).includes("Be brief."));
 });
+
+test("a reasoning-only agy turn is a local 424 so a combo falls back, not a silent 200", async () => {
+  const { runtime } = fixture(undefined, "reasoning-only");
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { messages: [{ role: "user", content: "hi" }] },
+  });
+  assert.equal(response.status, 424);
+  const body = await json(response);
+  assert.equal((body.error as JsonRecord).code, "agy_acp_empty_turn");
+});
+
+test("a streamed reasoning-only agy turn ends with an error frame, never a stop finish", async () => {
+  const { runtime } = fixture(undefined, "reasoning-only");
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: true,
+    body: { messages: [{ role: "user", content: "hi" }] },
+  });
+  const frames = await sse(response);
+  const last = frames.at(-1) as JsonRecord;
+  assert.equal((last.error as JsonRecord | undefined)?.code, "agy_acp_empty_turn");
+  assert.ok(!frames.includes("[DONE]"));
+  assert.ok(
+    !frames.some(
+      (frame) =>
+        typeof frame === "object" &&
+        ((frame as JsonRecord).choices as JsonRecord[] | undefined)?.[0]?.finish_reason === "stop"
+    )
+  );
+});
