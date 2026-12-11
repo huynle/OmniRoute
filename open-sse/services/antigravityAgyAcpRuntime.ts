@@ -348,38 +348,55 @@ export class AgyAcpConnectionRuntime {
   }
 
   /**
-   * Hold the SSE headers briefly for the leg's first event, so a failure before any output (an
-   * upstream quota 429 fails on agy's 2nd retry, ~5 s in) keeps its real HTTP status instead of
-   * becoming an error frame inside a 200 stream. The hold is bounded: after it, headers go out
-   * as before and chatCore's stream stall detection still covers a stuck agy.
+   * Hold the SSE headers briefly until the leg's first answer event (text, tool calls or its
+   * end), so a failure before any answer keeps its real HTTP status instead of becoming an error
+   * frame inside a 200 stream: an upstream quota 429 fails on agy's 2nd retry (~5 s in), and a
+   * turn that only thinks and then ends empty (agy_acp_empty_turn) must reach a combo before
+   * any byte, so it can fall back. Reasoning that arrives meanwhile is held and replayed in
+   * order. The hold is bounded: after it, headers go out as before and chatCore's stream stall
+   * detection still covers a stuck agy.
    */
   private async respondStream(
     turn: AgyAcpTurn,
     events: AsyncGenerator<AgyAcpTurnEvent>,
     meta: { id: string; model: string; created: number }
   ): Promise<Response> {
-    const pending = events.next();
+    const held: AgyAcpTurnEvent[] = [];
+    let pending: Promise<IteratorResult<AgyAcpTurnEvent>> | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const first = await Promise.race([
-      pending,
-      new Promise<null>((resolve) => {
-        timer = setTimeout(
-          () => resolve(null),
-          this.options.streamHeaderHoldMs ?? STREAM_HEADER_HOLD_MS
-        );
-        timer.unref?.();
-      }),
-    ]);
-    clearTimeout(timer);
-    if (first && !first.done && first.value.type === "error") {
-      await events.return(undefined);
-      logBridgeFailure(first.value.error);
-      return agyAcpErrorResponse(first.value.error);
+    const expired = new Promise<null>((resolve) => {
+      timer = setTimeout(
+        () => resolve(null),
+        this.options.streamHeaderHoldMs ?? STREAM_HEADER_HOLD_MS
+      );
+      timer.unref?.();
+    });
+    try {
+      while (true) {
+        pending = events.next();
+        const next = await Promise.race([pending, expired]);
+        if (!next) break; // hold expired: `pending` is replayed below
+        pending = null;
+        if (next.done) break;
+        if (next.value.type === "error") {
+          await events.return(undefined);
+          logBridgeFailure(next.value.error);
+          return agyAcpErrorResponse(next.value.error);
+        }
+        held.push(next.value);
+        if (next.value.type !== "reasoning") break;
+      }
+    } finally {
+      clearTimeout(timer);
     }
+    const waiting = pending;
     async function* replay(): AsyncGenerator<AgyAcpTurnEvent> {
-      const head = await pending;
-      if (head.done) return;
-      yield head.value;
+      yield* held;
+      if (waiting) {
+        const head = await waiting;
+        if (head.done) return;
+        yield head.value;
+      }
       yield* events;
     }
     return new Response(streamAgyAcpCompletion(replay(), meta, { onCancel: () => turn.cancel() }), {

@@ -22,7 +22,7 @@ test.afterEach(async () => {
   }
 });
 
-function fixture(binaryOverride?: string, scenario = "normal") {
+function fixture(binaryOverride?: string, scenario = "normal", extra: JsonRecord = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-runtime-"));
   roots.push(root);
   const fake = createFakeAgyAcp(root, scenario);
@@ -34,6 +34,7 @@ function fixture(binaryOverride?: string, scenario = "normal") {
     requestTimeoutMs: 3_000,
     toolTimeoutMs: 3_000,
     logPollIntervalMs: 20,
+    ...extra,
   });
   runtimes.push(runtime);
   return { root, profileDir: fake.profileDir, runtime };
@@ -510,7 +511,7 @@ test("a reasoning-only agy turn is a local 424 so a combo falls back, not a sile
   assert.equal((body.error as JsonRecord).code, "agy_acp_empty_turn");
 });
 
-test("a streamed reasoning-only agy turn ends with an error frame, never a stop finish", async () => {
+test("a streamed reasoning-only turn that fails within the header hold is a 424, not a 200", async () => {
   const { runtime } = fixture(undefined, "reasoning-only");
   const response = await runtime.chat({
     scope,
@@ -518,10 +519,50 @@ test("a streamed reasoning-only agy turn ends with an error frame, never a stop 
     stream: true,
     body: { messages: [{ role: "user", content: "hi" }] },
   });
+  assert.equal(response.status, 424);
+  assert.equal(((await json(response)).error as JsonRecord).code, "agy_acp_empty_turn");
+});
+
+test("held reasoning is replayed in order once the answer starts", async () => {
+  const { runtime } = fixture(undefined, "reasoning-text");
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: true,
+    body: { messages: [{ role: "user", content: "hi" }] },
+  });
+  assert.equal(response.status, 200);
+  const deltas = (await sse(response))
+    .filter((frame): frame is JsonRecord => typeof frame === "object")
+    .map((frame) => ((frame.choices as JsonRecord[])[0].delta as JsonRecord) ?? {});
+  assert.deepEqual(
+    deltas.filter((delta) => delta.reasoning_content || delta.content),
+    [{ reasoning_content: "Let me look." }, { content: "Found it." }]
+  );
+});
+
+test("after the hold, a reasoning-only turn ends its stream with an error frame, never stop", async () => {
+  const { runtime } = fixture(undefined, "reasoning-only", { streamHeaderHoldMs: 50 });
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: true,
+    body: { messages: [{ role: "user", content: "hi" }] },
+  });
+  assert.equal(response.status, 200);
   const frames = await sse(response);
   const last = frames.at(-1) as JsonRecord;
   assert.equal((last.error as JsonRecord | undefined)?.code, "agy_acp_empty_turn");
   assert.ok(!frames.includes("[DONE]"));
+  assert.ok(
+    frames.some(
+      (frame) =>
+        typeof frame === "object" &&
+        ((frame as JsonRecord).choices as JsonRecord[] | undefined)?.[0]?.delta &&
+        (((frame as JsonRecord).choices as JsonRecord[])[0].delta as JsonRecord)
+          .reasoning_content === "Let me look."
+    )
+  );
   assert.ok(
     !frames.some(
       (frame) =>
