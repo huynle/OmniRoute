@@ -33,6 +33,12 @@ export type AgyAcpBrokerBinding = {
    * `session/new` / `session/load` and stay fixed for the session.
    */
   setCatalog(tools: AgyAcpBrokerTool[]): void;
+  /**
+   * When agy last listed the current catalog (epoch ms), or null when it has not since
+   * `setCatalog`. agy lists during `session/new` / `session/load` and gives up after a short
+   * deadline, so a listing that is missing or late means the session runs without client tools.
+   */
+  catalogListedAt(): number | null;
   setTurn(turn: AgyAcpBrokerTurn): void;
   clearTurn(): void;
   revoke(): void;
@@ -135,6 +141,7 @@ type BindingState = {
   token: Buffer;
   turn: AgyAcpBrokerTurn | null;
   catalog: AgyAcpBrokerTool[];
+  listedAt: number | null;
 };
 
 function asRecord(value: unknown): JsonRecord {
@@ -185,7 +192,7 @@ export class AgyAcpToolBroker {
   bind(): AgyAcpBrokerBinding {
     const tokenBytes = randomBytes(32);
     const token = tokenBytes.toString("hex");
-    const state: BindingState = { token: tokenBytes, turn: null, catalog: [] };
+    const state: BindingState = { token: tokenBytes, turn: null, catalog: [], listedAt: null };
     this.bindings.set(token, state);
     const mcpServer = {
       name: MCP_SERVER_NAME,
@@ -201,7 +208,9 @@ export class AgyAcpToolBroker {
       mcpServer,
       setCatalog: (tools) => {
         state.catalog = tools.map((tool) => ({ ...tool }));
+        state.listedAt = null;
       },
+      catalogListedAt: () => state.listedAt,
       setTurn: (turn) => {
         state.turn = turn;
       },
@@ -261,7 +270,10 @@ export class AgyAcpToolBroker {
       activeTurn: !!turn,
       tools: state.catalog.length,
     });
-    if (frame.op === "list") return { tools: state.catalog };
+    if (frame.op === "list") {
+      state.listedAt = Date.now();
+      return { tools: state.catalog };
+    }
     if (frame.op !== "call") return { error: "unsupported_op" };
     const name = typeof frame.name === "string" ? frame.name : "";
     if (!turn || !state.catalog.some((tool) => tool.name === name)) {

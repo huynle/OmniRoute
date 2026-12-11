@@ -214,3 +214,21 @@ function rawBrokerRequest(socketPath: string, payload: JsonRecord): Promise<Json
     socket.on("error", reject);
   });
 }
+
+test("records when agy listed the session catalog, reset by a new catalog", async () => {
+  const broker = await startBroker();
+  const binding = broker.bind();
+  binding.setCatalog([{ name: "submit_tool_batch", inputSchema: { type: "object" } }]);
+  assert.equal(binding.catalogListedAt(), null);
+  const shim = launchShim(binding.mcpServer);
+  try {
+    const before = Date.now();
+    await shim.request("tools/list");
+    const listedAt = binding.catalogListedAt();
+    assert.ok(listedAt !== null && listedAt >= before && listedAt <= Date.now());
+    binding.setCatalog([{ name: "submit_tool_batch", inputSchema: { type: "object" } }]);
+    assert.equal(binding.catalogListedAt(), null, "a new session catalog has not been listed yet");
+  } finally {
+    shim.close();
+  }
+});
