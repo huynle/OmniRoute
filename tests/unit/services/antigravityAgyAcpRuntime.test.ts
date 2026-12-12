@@ -335,7 +335,10 @@ test("starts a fresh session when the client's tool catalog changes, since agy c
   assert.equal((await ask([weatherTool])).status, 200);
   assert.equal((await ask([weatherTool, calendarTool])).status, 200);
   assert.equal(sessionsCreated(profileDir), 2);
-  const listings = readFakeAgyLog(profileDir, "mcp-tools.jsonl");
+  // agy reuses an already loaded server with the same descriptor, so a changed catalog must
+  // reach agy under a new descriptor to be listed at all.
+  const listings = readFakeAgyLog(profileDir, "mcp-tools.jsonl").filter((entry) => entry.tools);
+  assert.equal(listings.length, 2);
   const description = (listing: Record<string, unknown>) =>
     String(((listing.tools as Array<{ description?: string }>)[0] ?? {}).description);
   assert.doesNotMatch(description(listings[0]), /get_calendar/);
@@ -611,4 +614,54 @@ test("a tool-free request does not depend on the client-tool server listing", as
   });
   assert.equal(response.status, 200);
   assert.equal(sessionsCreated(profileDir), 1);
+});
+
+test("a new session reusing agy's already loaded client-tool server is not rejected", async () => {
+  const { profileDir, runtime } = fixture();
+  const ask = (messages: JsonRecord[]) =>
+    runtime.chat({ scope, model, stream: false, body: { tools: [weatherTool], messages } });
+  assert.equal((await ask([{ role: "user", content: "hi" }])).status, 200);
+  // Diverged history forces a fresh session on the same binding and catalog.
+  const second = await ask([
+    { role: "user", content: "a different opening" },
+    { role: "assistant", content: "hello" },
+    { role: "user", content: "again" },
+  ]);
+  assert.equal(second.status, 200, JSON.stringify(await second.clone().json()));
+  assert.equal(sessionsCreated(profileDir), 2);
+  const entries = readFakeAgyLog(profileDir, "mcp-tools.jsonl");
+  assert.equal(entries.filter((entry) => entry.tools).length, 1, "agy listed only once");
+  assert.equal(entries.filter((entry) => entry.reused).length, 1);
+});
+
+test("a preload timeout after a healthy session in the same conversation is still caught", async () => {
+  const { profileDir, runtime } = fixture(undefined, "mcp-preload-timeout");
+  // Tool-free first turn: nothing to verify, nothing loaded.
+  assert.equal(
+    (
+      await runtime.chat({
+        scope,
+        model,
+        stream: false,
+        body: { messages: [{ role: "user", content: "hi" }] },
+      })
+    ).status,
+    200
+  );
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: {
+      tools: [weatherTool],
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "hello" },
+        { role: "user", content: "again" },
+      ],
+    },
+  });
+  assert.equal(response.status, 424);
+  assert.equal(((await json(response)).error as JsonRecord).code, "agy_acp_tools_unavailable");
+  assert.equal(prompts(profileDir).length, 1);
 });
