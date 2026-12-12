@@ -37,7 +37,10 @@ let authenticated = false;
 const sessionMcp = new Map();
 
 // Official agy connects session MCP servers and lists their tools once, when the
-// session is created or loaded, then reuses that listing for every prompt.
+// session is created or loaded, then reuses that listing for every prompt. Like agy 1.5.x
+// (verified 2026-12-12), a server it already loaded in this process is reused by later
+// sessions with the same descriptor without listing again; a failed one is retried.
+const loadedMcp = new Map();
 let preloadMisses = 0;
 async function connectSessionMcp(sessionId, servers) {
   // Like official agy when the MCP server misses its ~5 s preload deadline (2026-12-11): the
@@ -52,11 +55,16 @@ async function connectSessionMcp(sessionId, servers) {
     sessionMcp.set(sessionId, { client: null, tools: [] });
     return;
   }
-  const previous = sessionMcp.get(sessionId);
-  if (previous && previous.client) previous.client.close();
   const server = servers[0];
   if (!server) {
     sessionMcp.set(sessionId, { client: null, tools: [] });
+    return;
+  }
+  const descriptor = JSON.stringify(server);
+  const cached = loadedMcp.get(descriptor);
+  if (cached) {
+    log("mcp-tools.jsonl", { sessionId, reused: true });
+    sessionMcp.set(sessionId, cached);
     return;
   }
   const client = startMcp(server);
@@ -64,7 +72,9 @@ async function connectSessionMcp(sessionId, servers) {
   const listed = await client.request("tools/list");
   const tools = (listed.result && listed.result.tools) || [];
   log("mcp-tools.jsonl", { sessionId, tools });
-  sessionMcp.set(sessionId, { client, tools });
+  const loaded = { client, tools };
+  loadedMcp.set(descriptor, loaded);
+  sessionMcp.set(sessionId, loaded);
 }
 const permissionWaiters = new Map();
 let permissionSequence = 0;

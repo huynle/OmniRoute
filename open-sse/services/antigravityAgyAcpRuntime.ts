@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import { logger } from "../utils/logger.ts";
 
@@ -51,6 +51,8 @@ type ConversationSide = {
   binding: AgyAcpBrokerBinding;
   /** Serialized session tool catalog: agy caches MCP tools per session. */
   catalogKey: string | null;
+  /** `<process generation>:<catalogKey>` whose client-tool server agy is known to have loaded. */
+  toolsLoaded: string | null;
   inputFingerprint: string | null;
   systemPromptAppend: string | null;
   modelId: string | null;
@@ -294,7 +296,21 @@ export class AgyAcpConnectionRuntime {
     needsTools: boolean
   ) {
     // No systemPromptAppend: client instructions open the first user turn (see prepareTurn).
-    const options = { mcpServers: [side.binding.mcpServer] };
+    // agy keeps each MCP server it loaded for the life of its process and reuses it, without
+    // listing again, for any later session with the same descriptor (agy 1.5.x, 2026-12-12).
+    // The catalog fingerprint in the descriptor makes a changed catalog a new server that agy
+    // must load and list; an unchanged one is reused, which is healthy.
+    const catalogKey = side.catalogKey ?? "";
+    const server = side.binding.mcpServer as { env?: unknown[] };
+    const fingerprint = createHash("sha256").update(catalogKey).digest("hex").slice(0, 16);
+    const options = {
+      mcpServers: [
+        {
+          ...server,
+          env: [...(server.env ?? []), { name: "OMNIROUTE_AGY_CATALOG", value: fingerprint }],
+        },
+      ],
+    };
     // Spawn and handshake first, so their time does not count against the preload deadline.
     await this.supervisor.start();
     const deadlineMs = this.options.mcpPreloadDeadlineMs ?? MCP_PRELOAD_DEADLINE_MS;
@@ -306,9 +322,16 @@ export class AgyAcpConnectionRuntime {
       const conversation = await this.registry.resolve(scope, options);
       if (!needsTools || !opensSession) return conversation;
       const listedAt = side.binding.catalogListedAt();
-      const loaded =
-        listedAt !== null && listedAt !== listedBefore && listedAt - startedAt <= deadlineMs;
-      if (loaded) return conversation;
+      const listedNow = listedAt !== null && listedAt !== listedBefore;
+      const loadedKey = `${this.supervisor.generation}:${catalogKey}`;
+      if (listedNow && listedAt - startedAt <= deadlineMs) {
+        side.toolsLoaded = loadedKey;
+        return conversation;
+      }
+      // No listing at all: agy reused the server it already loaded for this catalog. A server
+      // that failed to load is never reused (agy retries it and lists), so only a server we
+      // verified earlier in this process can be silently reused.
+      if (!listedNow && side.toolsLoaded === loadedKey) return conversation;
       log.warn("agy session started without the client-tool server", {
         attempt,
         listedAfterMs: listedAt !== null && listedAt !== listedBefore ? listedAt - startedAt : null,
@@ -441,6 +464,7 @@ export class AgyAcpConnectionRuntime {
       side = {
         binding: this.broker.bind(),
         catalogKey: null,
+        toolsLoaded: null,
         inputFingerprint: null,
         systemPromptAppend: null,
         modelId: null,
