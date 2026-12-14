@@ -193,6 +193,34 @@ export const EXTRA_MODULE_ENTRIES = [
     src: ["node_modules", "uuid"],
     dest: ["node_modules", "uuid"],
   },
+  // Fork: executors/antigravity.ts statically imports the agy ACP transport, whose
+  // client-tool schema check uses ajv, and the worker bundles the provider graph.
+  // Ship ajv and its runtime closure like the other worker externals (uuid entry).
+  {
+    label: "compression worker external: ajv",
+    src: ["node_modules", "ajv"],
+    dest: ["node_modules", "ajv"],
+  },
+  {
+    label: "compression worker external: fast-deep-equal",
+    src: ["node_modules", "fast-deep-equal"],
+    dest: ["node_modules", "fast-deep-equal"],
+  },
+  {
+    label: "compression worker external: fast-uri",
+    src: ["node_modules", "fast-uri"],
+    dest: ["node_modules", "fast-uri"],
+  },
+  {
+    label: "compression worker external: json-schema-traverse",
+    src: ["node_modules", "json-schema-traverse"],
+    dest: ["node_modules", "json-schema-traverse"],
+  },
+  {
+    label: "compression worker external: require-from-string",
+    src: ["node_modules", "require-from-string"],
+    dest: ["node_modules", "require-from-string"],
+  },
   {
     // compression worker runtime external — see uuid entry for background.
     label: "compression worker external: @toon-format/toon",
