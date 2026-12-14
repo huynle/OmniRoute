@@ -53,6 +53,7 @@ import {
   foldReasoningForOpenAIChat,
 } from "../../services/gpt5SamplingGuard.ts";
 import { wireAdaptiveEffort } from "./adaptiveEffortWiring.ts";
+import { isAgyAcpTransport } from "../../services/antigravityAgyAcpTransportFlag.ts";
 import { stripClientTierFields } from "./clientTierFieldStrip.ts";
 import { applyModelRequestDefaults } from "../../services/modelRequestDefaults.ts";
 import type { ModelRequestDefaults } from "../../config/modelRequestDefaults.ts";
@@ -563,6 +564,8 @@ function normalizeAttemptBody(opts: PrepareUpstreamBodyOptions): Body {
       provider,
       model: modelToCall,
       codexThinking: opts.credentials?.providerSpecificData?._omnirouteCodexThinking,
+      agyAcpTransport:
+        provider === "antigravity" && isAgyAcpTransport(opts.credentials?.providerSpecificData),
     });
   }
   if (provider === "xiaomi-mimo") bodyToSend = normalizeMimoThinking(bodyToSend);

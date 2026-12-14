@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { ANTIGRAVITY_MODEL_ALIASES } from "../config/antigravityModelAliases.ts";
+import { isAdaptiveEffort } from "./adaptiveEffort.ts";
 import { AgyAcpBridgeError } from "./antigravityAgyAcpSupervisor.ts";
 
 type JsonRecord = Record<string, unknown>;
@@ -229,12 +230,19 @@ export function validateAgyAcpChatRequest(body: JsonRecord): AgyAcpValidatedRequ
     parallelToolCalls: body.parallel_tool_calls !== false,
     systemPromptAppend: readSystemPromptAppend(body),
     toolChoice: body.tool_choice === "none" ? "none" : "auto",
-    reasoningEffort:
-      typeof body.reasoning_effort === "string" && body.reasoning_effort
-        ? body.reasoning_effort.toLowerCase()
-        : null,
+    reasoningEffort: readExplicitReasoningEffort(body.reasoning_effort),
     ignoredParameters,
   };
+}
+
+/**
+ * An explicit client effort selects an agy tier. Automatic effort ("auto", from Claude adaptive
+ * thinking) is not a tier: the requested model id already names one, so it means no effort.
+ */
+function readExplicitReasoningEffort(value: unknown): string | null {
+  if (typeof value !== "string" || !value) return null;
+  const effort = value.toLowerCase();
+  return isAdaptiveEffort(effort) ? null : effort;
 }
 
 /** Thought tiers agy encodes as a model-id suffix (`agy --effort` levels). */

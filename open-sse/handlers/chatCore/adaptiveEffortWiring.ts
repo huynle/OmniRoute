@@ -34,11 +34,20 @@ export interface AdaptiveEffortContext {
   /** Resolved target, used for provider-specific handling of auto. */
   provider?: string | null | undefined;
   codexThinking?: unknown;
+  /**
+   * The connection uses the official agy ACP transport. agy serves each thought tier as its
+   * own model id, so automatic effort stays literal and the requested id names the tier.
+   */
+  agyAcpTransport?: boolean;
 }
 
 /** K3.1 can reject literal auto; the Hetzner executor omits it so the endpoint chooses. */
 function upstreamOwnsAutoEffort(ctx: AdaptiveEffortContext): boolean {
-  return isKimiK31Model(ctx.model) || isHetznerQwen38Model(ctx.provider, ctx.model);
+  return (
+    ctx.agyAcpTransport === true ||
+    isKimiK31Model(ctx.model) ||
+    isHetznerQwen38Model(ctx.provider, ctx.model)
+  );
 }
 
 function codexCatalogEfforts(ctx: AdaptiveEffortContext): readonly string[] | undefined {
