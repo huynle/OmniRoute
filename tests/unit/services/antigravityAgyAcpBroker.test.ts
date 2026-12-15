@@ -56,6 +56,9 @@ function launchShim(server: JsonRecord) {
         child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
       });
     },
+    notify(method: string, params: JsonRecord = {}) {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
+    },
     close() {
       child.kill("SIGTERM");
     },
@@ -215,19 +218,93 @@ function rawBrokerRequest(socketPath: string, payload: JsonRecord): Promise<Json
   });
 }
 
+async function waitFor<T>(read: () => T | null, timeoutMs = 2_000): Promise<T | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = read();
+    if (value !== null) return value;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return read();
+}
+
+const catalogA = [{ name: "submit_tool_batch", inputSchema: { type: "object" } }];
+const catalogB = [
+  { name: "submit_tool_batch", description: "changed", inputSchema: { type: "object" } },
+];
+
 test("records when agy listed the session catalog, reset by a new catalog", async () => {
   const broker = await startBroker();
   const binding = broker.bind();
-  binding.setCatalog([{ name: "submit_tool_batch", inputSchema: { type: "object" } }]);
+  binding.setCatalog(catalogA);
   assert.equal(binding.catalogListedAt(), null);
   const shim = launchShim(binding.mcpServer);
   try {
     const before = Date.now();
     await shim.request("tools/list");
-    const listedAt = binding.catalogListedAt();
+    const listedAt = await waitFor(() => binding.catalogListedAt());
     assert.ok(listedAt !== null && listedAt >= before && listedAt <= Date.now());
-    binding.setCatalog([{ name: "submit_tool_batch", inputSchema: { type: "object" } }]);
+    binding.setCatalog(catalogA);
     assert.equal(binding.catalogListedAt(), null, "a new session catalog has not been listed yet");
+  } finally {
+    shim.close();
+  }
+});
+
+// Prod 2026-12-15: OmniRoute's event loop stalled past agy's ~5 s MCP preload deadline while the
+// shim waited on the broker for tools/list. The listing must not depend on OmniRoute at all.
+test("answers tools/list from the session catalog without a broker round trip", async () => {
+  const broker = await startBroker();
+  const binding = broker.bind();
+  binding.setCatalog(catalogA);
+  const server = binding.mcpServer;
+  const unreachable = {
+    ...server,
+    env: (server.env as Array<{ name: string; value: string }>).map((entry) =>
+      entry.name === "OMNIROUTE_AGY_BROKER_SOCKET"
+        ? { ...entry, value: "/nonexistent/b.sock" }
+        : entry
+    ),
+  };
+  const shim = launchShim(unreachable);
+  try {
+    const listed = await shim.request("tools/list");
+    assert.deepEqual((listed.result as JsonRecord).tools, catalogA);
+  } finally {
+    shim.close();
+  }
+});
+
+test("an unchanged catalog keeps the server descriptor; a changed one gets a new one", async () => {
+  const broker = await startBroker();
+  const binding = broker.bind();
+  binding.setCatalog(catalogA);
+  const first = JSON.stringify(binding.mcpServer);
+  binding.setCatalog(catalogA.map((tool) => ({ ...tool })));
+  assert.equal(JSON.stringify(binding.mcpServer), first, "agy reuses an identical descriptor");
+  binding.setCatalog(catalogB);
+  assert.notEqual(JSON.stringify(binding.mcpServer), first);
+  const shim = launchShim(binding.mcpServer);
+  try {
+    const listed = await shim.request("tools/list");
+    assert.deepEqual((listed.result as JsonRecord).tools, catalogB);
+  } finally {
+    shim.close();
+  }
+});
+
+test("a listing agy cancelled does not count as loaded", async () => {
+  const broker = await startBroker();
+  const binding = broker.bind();
+  binding.setCatalog(catalogA);
+  const shim = launchShim(binding.mcpServer);
+  try {
+    await shim.request("tools/list");
+    assert.ok(await waitFor(() => binding.catalogListedAt()));
+    // agy gives up at its preload deadline and cancels the request it was waiting on (id 1).
+    shim.notify("notifications/cancelled", { requestId: 1, reason: "context deadline exceeded" });
+    const voided = await waitFor(() => (binding.catalogListedAt() === null ? true : null));
+    assert.equal(voided, true);
   } finally {
     shim.close();
   }

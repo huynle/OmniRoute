@@ -34,6 +34,7 @@ function fixture(binaryOverride?: string, scenario = "normal", extra: JsonRecord
     requestTimeoutMs: 3_000,
     toolTimeoutMs: 3_000,
     logPollIntervalMs: 20,
+    toolsRetryBackoffMs: 20,
     ...extra,
   });
   runtimes.push(runtime);
@@ -600,7 +601,7 @@ test("fails fast with a retryable error when agy keeps missing the client-tool s
   });
   assert.equal(response.status, 424);
   assert.equal(((await json(response)).error as JsonRecord).code, "agy_acp_tools_unavailable");
-  assert.equal(sessionsCreated(profileDir), 2);
+  assert.equal(sessionsCreated(profileDir), 3);
   assert.equal(prompts(profileDir).length, 0, "never prompt a session without the client tools");
 });
 
@@ -677,4 +678,38 @@ test("serves a tier-suffixed model despite a different effort and discloses the 
   assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
   assert.match(response.headers.get("x-agy-acp-ignored-params") ?? "", /reasoning_effort/);
   assert.equal(prompts(profileDir).length, 1);
+});
+
+const toolTurn = (runtime: Runtime) =>
+  runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { messages: [{ role: "user", content: "hi" }], tools: [weatherTool] },
+  });
+
+// Prod 2026-12-15 07:56Z: listings at 4.2 and 4.7 s were inside agy's ~5 s deadline (agy used the
+// tools) but over our own 4 s cutoff, and the retry reused that loaded server without listing.
+test("a slow listing that agy accepted is not rejected by a local cutoff", async () => {
+  const { profileDir, runtime } = fixture(undefined, "mcp-slow-list", {
+    mcpPreloadDeadlineMs: 100,
+  });
+  const response = await toolTurn(runtime);
+  assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
+  assert.equal(sessionsCreated(profileDir), 1);
+});
+
+test("a listing agy cancelled at its deadline is a missing client-tool server", async () => {
+  const { profileDir, runtime } = fixture(undefined, "mcp-list-cancelled");
+  const response = await toolTurn(runtime);
+  assert.equal(response.status, 424);
+  assert.equal(((await json(response)).error as JsonRecord).code, "agy_acp_tools_unavailable");
+  assert.equal(prompts(profileDir).length, 0, "never prompt a session without the client tools");
+});
+
+test("two preload misses in a row still succeed on a bounded third session", async () => {
+  const { profileDir, runtime } = fixture(undefined, "mcp-preload-timeout-twice");
+  const response = await toolTurn(runtime);
+  assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
+  assert.equal(sessionsCreated(profileDir), 3);
 });

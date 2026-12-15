@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 
 import { logger } from "../utils/logger.ts";
 
@@ -43,8 +43,8 @@ export type AgyAcpRuntimeOptions = AgyAcpSupervisorOptions & {
   toolTimeoutMs?: number;
   maxConversations?: number;
   streamHeaderHoldMs?: number;
-  /** Latest a session's client-tool listing may arrive and still count (see MCP_PRELOAD_DEADLINE_MS). */
-  mcpPreloadDeadlineMs?: number;
+  /** Pause before another session after agy started one without the client tools. */
+  toolsRetryBackoffMs?: number;
 };
 
 type ConversationSide = {
@@ -65,12 +65,17 @@ const DEFAULT_MAX_CONVERSATIONS = 256;
 const STREAM_HEADER_HOLD_MS = 15_000;
 /**
  * agy waits ~5 s for a session's MCP servers during session/new, then logs "Failed to preload
- * the session's MCP servers: context deadline exceeded" and creates the session anyway, without
- * those tools; ACP reports nothing (agy 1.5.x, 2026-12-11). The broker answers the listing from
- * OmniRoute's own event loop, so a stalled loop misses that deadline. A listing later than this
- * (kept under agy's deadline) or none at all means the model cannot call client tools.
+ * the session's MCP servers: context deadline exceeded", cancels the pending request, and creates
+ * the session anyway, without those tools; ACP reports nothing (agy 1.5.x, 2026-12-11). The shim
+ * answers tools/list from a file, so OmniRoute's event loop is not on that path, and reports
+ * the listing (or agy's cancel of it) to the broker afterwards. Those reports go through the
+ * event loop, so they may land shortly after session/new returns: wait for them this long.
  */
-const MCP_PRELOAD_DEADLINE_MS = 4_000;
+const LISTING_REPORT_WAIT_MS = 1_000;
+/** A cancel can overtake nothing once agy has returned, but its report may still be in flight. */
+const CANCEL_REPORT_GRACE_MS = 100;
+const TOOLS_ATTEMPTS = 3;
+const TOOLS_RETRY_BACKOFF_MS = 500;
 
 /**
  * Local agy runtime failures (missing binary, crash, timeout, login) are
@@ -116,6 +121,10 @@ function scopeKey(scope: AgyAcpConversationScope): string {
 }
 
 const log = logger("AGY_ACP");
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 // Not x-omniroute-*: chatCore strips that reserved prefix from upstream responses.
 export const IGNORED_PARAMS_HEADER = "x-agy-acp-ignored-params";
 
@@ -301,54 +310,60 @@ export class AgyAcpConnectionRuntime {
     // No systemPromptAppend: client instructions open the first user turn (see prepareTurn).
     // agy keeps each MCP server it loaded for the life of its process and reuses it, without
     // listing again, for any later session with the same descriptor (agy 1.5.x, 2026-12-12).
-    // The catalog fingerprint in the descriptor makes a changed catalog a new server that agy
-    // must load and list; an unchanged one is reused, which is healthy.
+    // The broker names the catalog file by its fingerprint, so a changed catalog is a new server
+    // that agy must load and list; an unchanged one is reused, which is healthy.
     const catalogKey = side.catalogKey ?? "";
-    const server = side.binding.mcpServer as { env?: unknown[] };
-    const fingerprint = createHash("sha256").update(catalogKey).digest("hex").slice(0, 16);
-    const options = {
-      mcpServers: [
-        {
-          ...server,
-          env: [...(server.env ?? []), { name: "OMNIROUTE_AGY_CATALOG", value: fingerprint }],
-        },
-      ],
-    };
-    // Spawn and handshake first, so their time does not count against the preload deadline.
+    const options = { mcpServers: [side.binding.mcpServer] };
     await this.supervisor.start();
-    const deadlineMs = this.options.mcpPreloadDeadlineMs ?? MCP_PRELOAD_DEADLINE_MS;
     for (let attempt = 1; ; attempt += 1) {
       const known = this.registry.get(scope);
       const opensSession = !known || known.generation !== this.supervisor.generation;
       const listedBefore = side.binding.catalogListedAt();
-      const startedAt = Date.now();
       const conversation = await this.registry.resolve(scope, options);
       if (!needsTools || !opensSession) return conversation;
-      const listedAt = side.binding.catalogListedAt();
-      const listedNow = listedAt !== null && listedAt !== listedBefore;
       const loadedKey = `${this.supervisor.generation}:${catalogKey}`;
-      if (listedNow && listedAt - startedAt <= deadlineMs) {
-        side.toolsLoaded = loadedKey;
-        return conversation;
-      }
+      const listedNow = () => {
+        const listedAt = side.binding.catalogListedAt();
+        return listedAt !== null && listedAt !== listedBefore;
+      };
       // No listing at all: agy reused the server it already loaded for this catalog. A server
       // that failed to load is never reused (agy retries it and lists), so only a server we
       // verified earlier in this process can be silently reused.
-      if (!listedNow && side.toolsLoaded === loadedKey) return conversation;
-      log.warn("agy session started without the client-tool server", {
-        attempt,
-        listedAfterMs: listedAt !== null && listedAt !== listedBefore ? listedAt - startedAt : null,
-      });
+      if (!listedNow() && side.toolsLoaded === loadedKey) return conversation;
+      if (await this.settles(listedNow, LISTING_REPORT_WAIT_MS)) {
+        await delay(CANCEL_REPORT_GRACE_MS);
+        if (listedNow()) {
+          side.toolsLoaded = loadedKey;
+          return conversation;
+        }
+      }
+      log.warn("agy session started without the client-tool server", { attempt });
       this.registry.delete(scope);
       side.modelId = null;
-      if (attempt >= 2) {
+      if (attempt >= TOOLS_ATTEMPTS) {
         throw new AgyAcpBridgeError(
           "Antigravity ACP could not attach the client tools to its session",
           "agy_acp_tools_unavailable",
           502
         );
       }
+      await delay(this.options.toolsRetryBackoffMs ?? TOOLS_RETRY_BACKOFF_MS);
     }
+  }
+
+  /** Polls `condition` until it holds or `timeoutMs` passes. */
+  private async settles(condition: () => boolean, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (!condition()) {
+      if (Date.now() >= deadline) {
+        // After a stalled event loop the timer phase runs before pending socket reads: let one
+        // I/O phase deliver an already-sent report before giving up.
+        await new Promise((resolve) => setImmediate(resolve));
+        return condition();
+      }
+      await delay(20);
+    }
+    return true;
   }
 
   private respond(turn: AgyAcpTurn, input: AgyAcpChatInput): Response | Promise<Response> {

@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -34,9 +34,10 @@ export type AgyAcpBrokerBinding = {
    */
   setCatalog(tools: AgyAcpBrokerTool[]): void;
   /**
-   * When agy last listed the current catalog (epoch ms), or null when it has not since
-   * `setCatalog`. agy lists during `session/new` / `session/load` and gives up after a short
-   * deadline, so a listing that is missing or late means the session runs without client tools.
+   * When agy last listed the current catalog (epoch ms, as reported by the shim after it
+   * replied), or null when it has not since `setCatalog`, or agy cancelled that listing (it gives
+   * up at its ~5 s preload deadline and runs the session without the tools). Reports arrive
+   * asynchronously, shortly after the shim answered agy.
    */
   catalogListedAt(): number | null;
   setTurn(turn: AgyAcpBrokerTurn): void;
@@ -59,9 +60,13 @@ const GENERIC_CALL_ERROR = "OmniRoute could not complete the client tool call.";
  * depend on how the Next.js standalone bundle packages source files.
  */
 const SHIM_SOURCE = String.raw`"use strict";
+const fs = require("node:fs");
 const net = require("node:net");
 const socketPath = process.env.OMNIROUTE_AGY_BROKER_SOCKET;
 const token = process.env.OMNIROUTE_AGY_BROKER_TOKEN;
+const catalogFile = process.env.OMNIROUTE_AGY_CATALOG_FILE;
+const instance = Math.random().toString(36).slice(2) + Date.now().toString(36);
+const answeredLists = new Set();
 const send = (message) =>
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
 
@@ -86,9 +91,27 @@ function broker(payload) {
   });
 }
 
+// The catalog is a file written before session/new: agy's tools/list is answered without a
+// round trip to OmniRoute, whose event loop may be stalled past agy's preload deadline.
+function readCatalog() {
+  if (!catalogFile) return null;
+  try {
+    const tools = JSON.parse(fs.readFileSync(catalogFile, "utf8"));
+    return Array.isArray(tools) ? tools : null;
+  } catch {
+    return null;
+  }
+}
+
 async function handle(message) {
   const params = message.params || {};
   const id = message.id;
+  if (message.method === "notifications/cancelled") {
+    if (answeredLists.has(params.requestId)) {
+      broker({ op: "cancelled", instance, catalog: catalogFile || "" });
+    }
+    return;
+  }
   if (message.method === "initialize") {
     return send({
       id,
@@ -102,8 +125,16 @@ async function handle(message) {
   if (id === undefined || id === null) return;
   if (message.method === "ping") return send({ id, result: {} });
   if (message.method === "tools/list") {
-    const reply = await broker({ op: "list" });
-    return send({ id, result: { tools: Array.isArray(reply.tools) ? reply.tools : [] } });
+    let tools = readCatalog();
+    if (!tools) {
+      const reply = await broker({ op: "list" });
+      tools = Array.isArray(reply.tools) ? reply.tools : [];
+    }
+    send({ id, result: { tools } });
+    answeredLists.add(id);
+    // After the reply, never before: the report only records that agy got the catalog.
+    broker({ op: "listed", instance, catalog: catalogFile || "" });
+    return;
   }
   if (message.method === "tools/call") {
     const reply = await broker({ op: "call", name: params.name, arguments: params.arguments });
@@ -137,11 +168,16 @@ process.stdin.on("data", (chunk) => {
 process.stdin.on("end", () => process.exit(0));
 `;
 
+type Listing = { catalogFile: string; at: number; cancelled: boolean };
+
 type BindingState = {
   token: Buffer;
   turn: AgyAcpBrokerTurn | null;
   catalog: AgyAcpBrokerTool[];
-  listedAt: number | null;
+  catalogFile: string;
+  catalogFiles: Set<string>;
+  /** Listing reports since the last setCatalog, by shim instance. */
+  listings: Map<string, Listing>;
 };
 
 function asRecord(value: unknown): JsonRecord {
@@ -192,25 +228,56 @@ export class AgyAcpToolBroker {
   bind(): AgyAcpBrokerBinding {
     const tokenBytes = randomBytes(32);
     const token = tokenBytes.toString("hex");
-    const state: BindingState = { token: tokenBytes, turn: null, catalog: [], listedAt: null };
-    this.bindings.set(token, state);
-    const mcpServer = {
-      name: MCP_SERVER_NAME,
-      command: process.execPath,
-      args: [this.shimPath],
-      env: [
-        { name: "OMNIROUTE_AGY_BROKER_SOCKET", value: this.socketPath },
-        { name: "OMNIROUTE_AGY_BROKER_TOKEN", value: token },
-        ...(process.versions.electron ? [{ name: "ELECTRON_RUN_AS_NODE", value: "1" }] : []),
-      ],
+    const state: BindingState = {
+      token: tokenBytes,
+      turn: null,
+      catalog: [],
+      catalogFile: "",
+      catalogFiles: new Set(),
+      listings: new Map(),
     };
+    this.bindings.set(token, state);
+    const baseEnv = [
+      { name: "OMNIROUTE_AGY_BROKER_SOCKET", value: this.socketPath },
+      { name: "OMNIROUTE_AGY_BROKER_TOKEN", value: token },
+      ...(process.versions.electron ? [{ name: "ELECTRON_RUN_AS_NODE", value: "1" }] : []),
+    ];
+    const tokenId = createHash("sha256").update(token).digest("hex").slice(0, 16);
+    const dir = this.dir;
     return {
-      mcpServer,
+      // The catalog file is named by the catalog's fingerprint, so the descriptor stays identical
+      // for an unchanged catalog (agy reuses a server it already loaded) and changes with it.
+      get mcpServer() {
+        return {
+          name: MCP_SERVER_NAME,
+          command: process.execPath,
+          args: [path.join(dir ?? "", "mcp-shim.cjs")],
+          env: state.catalogFile
+            ? [...baseEnv, { name: "OMNIROUTE_AGY_CATALOG_FILE", value: state.catalogFile }]
+            : baseEnv,
+        };
+      },
       setCatalog: (tools) => {
         state.catalog = tools.map((tool) => ({ ...tool }));
-        state.listedAt = null;
+        state.listings.clear();
+        if (!dir) return;
+        const json = JSON.stringify(state.catalog);
+        const fingerprint = createHash("sha256").update(json).digest("hex").slice(0, 16);
+        const file = path.join(dir, `cat-${tokenId}-${fingerprint}.json`);
+        if (!state.catalogFiles.has(file)) {
+          fs.writeFileSync(file, json, { mode: 0o600 });
+          state.catalogFiles.add(file);
+        }
+        state.catalogFile = file;
       },
-      catalogListedAt: () => state.listedAt,
+      catalogListedAt: () => {
+        let latest: number | null = null;
+        for (const listing of state.listings.values()) {
+          if (listing.cancelled || listing.catalogFile !== state.catalogFile) continue;
+          latest = Math.max(latest ?? 0, listing.at);
+        }
+        return latest;
+      },
       setTurn: (turn) => {
         state.turn = turn;
       },
@@ -220,6 +287,8 @@ export class AgyAcpToolBroker {
       revoke: () => {
         state.turn = null;
         this.bindings.delete(token);
+        for (const file of state.catalogFiles) fs.rmSync(file, { force: true });
+        state.catalogFiles.clear();
       },
     };
   }
@@ -270,9 +339,27 @@ export class AgyAcpToolBroker {
       activeTurn: !!turn,
       tools: state.catalog.length,
     });
-    if (frame.op === "list") {
-      state.listedAt = Date.now();
-      return { tools: state.catalog };
+    if (frame.op === "list") return { tools: state.catalog };
+    if (frame.op === "listed" || frame.op === "cancelled") {
+      const instance = typeof frame.instance === "string" ? frame.instance.slice(0, 64) : "";
+      const catalogFile = typeof frame.catalog === "string" ? frame.catalog : "";
+      if (!instance) return { error: "invalid_frame" };
+      const listing = state.listings.get(instance);
+      if (frame.op === "listed") {
+        // A cancel may overtake its listing on a separate socket: keep it cancelled.
+        state.listings.set(instance, {
+          catalogFile,
+          at: Date.now(),
+          cancelled: listing?.cancelled ?? false,
+        });
+      } else {
+        state.listings.set(instance, {
+          catalogFile,
+          at: listing?.at ?? Date.now(),
+          cancelled: true,
+        });
+      }
+      return { ok: true };
     }
     if (frame.op !== "call") return { error: "unsupported_op" };
     const name = typeof frame.name === "string" ? frame.name : "";

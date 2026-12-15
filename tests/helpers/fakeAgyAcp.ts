@@ -48,7 +48,8 @@ async function connectSessionMcp(sessionId, servers) {
   if (
     servers[0] &&
     (scenario === "mcp-preload-timeout" ||
-      (scenario === "mcp-preload-timeout-once" && preloadMisses === 0))
+      (scenario === "mcp-preload-timeout-once" && preloadMisses === 0) ||
+      (scenario === "mcp-preload-timeout-twice" && preloadMisses < 2))
   ) {
     preloadMisses += 1;
     log("mcp-tools.jsonl", { sessionId, preloadFailed: true });
@@ -68,8 +69,20 @@ async function connectSessionMcp(sessionId, servers) {
     return;
   }
   const client = startMcp(server);
+  // A listing that is slow but inside agy's deadline still loads the server (agy 1.5.x accepted
+  // one at 4.8 s, 2026-12-15).
+  if (scenario === "mcp-slow-list") await new Promise((resolve) => setTimeout(resolve, 300));
   await client.request("initialize", { protocolVersion: "2025-06-18", capabilities: {} });
   const listed = await client.request("tools/list");
+  if (scenario === "mcp-list-cancelled") {
+    // agy hit its deadline first: it cancels the request and runs the session without the tools.
+    client.notify("notifications/cancelled", { requestId: 2, reason: "context deadline exceeded" });
+    log("mcp-tools.jsonl", { sessionId, preloadFailed: true });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    client.close();
+    sessionMcp.set(sessionId, { client: null, tools: [] });
+    return;
+  }
   const tools = (listed.result && listed.result.tools) || [];
   log("mcp-tools.jsonl", { sessionId, tools });
   const loaded = { client, tools };
@@ -113,6 +126,9 @@ function startMcp(server) {
         waiting.set(id, resolve);
         child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params: params || {} }) + "\n");
       });
+    },
+    notify(method, params) {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params: params || {} }) + "\n");
     },
     close() {
       child.kill("SIGTERM");
