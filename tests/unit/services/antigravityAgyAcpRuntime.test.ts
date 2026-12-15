@@ -665,3 +665,16 @@ test("a preload timeout after a healthy session in the same conversation is stil
   assert.equal(((await json(response)).error as JsonRecord).code, "agy_acp_tools_unavailable");
   assert.equal(prompts(profileDir).length, 1);
 });
+
+test("serves a tier-suffixed model despite a different effort and discloses the effort as ignored", async () => {
+  const { profileDir, runtime } = fixture();
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { messages: [{ role: "user", content: "hi" }], reasoning_effort: "medium" },
+  });
+  assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
+  assert.match(response.headers.get("x-agy-acp-ignored-params") ?? "", /reasoning_effort/);
+  assert.equal(prompts(profileDir).length, 1);
+});
