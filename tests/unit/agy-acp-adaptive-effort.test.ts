@@ -46,8 +46,8 @@ test("the agy ACP request treats automatic effort as no explicit effort", () => 
   });
   assert.equal(validated.reasoningEffort, null);
   const catalog = [{ modelId: "gemini-4-neon-medium" }, { modelId: "gemini-4-neon-high" }];
-  assert.equal(
-    resolveAgyAcpModel("gemini-4-neon-high", validated.reasoningEffort, catalog),
-    "gemini-4-neon-high"
-  );
+  assert.deepEqual(resolveAgyAcpModel("gemini-4-neon-high", validated.reasoningEffort, catalog), {
+    modelId: "gemini-4-neon-high",
+    effortIgnored: false,
+  });
 });

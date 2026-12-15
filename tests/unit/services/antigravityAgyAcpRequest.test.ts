@@ -327,42 +327,91 @@ const catalog = [
   { modelId: "claude-sonnet-5-5" },
 ];
 
-function expectModelError(model: string, effort: string | null, code: string) {
-  assert.throws(
-    () => resolveAgyAcpModel(model, effort, catalog),
-    (error: unknown) => error instanceof AgyAcpBridgeError && error.code === code
-  );
-}
+const resolve = (model: string, effort: string | null) =>
+  resolveAgyAcpModel(model, effort, catalog);
 
 test("resolves exact agy model ids, ignoring a provider prefix and case", () => {
-  assert.equal(resolveAgyAcpModel("gemini-4-neon-high", null, catalog), "gemini-4-neon-high");
-  assert.equal(
-    resolveAgyAcpModel("antigravity/Gemini-4-Neon-Low", null, catalog),
-    "gemini-4-neon-low"
-  );
-  assert.equal(resolveAgyAcpModel("claude-sonnet-5-5", null, catalog), "claude-sonnet-5-5");
+  assert.deepEqual(resolve("gemini-4-neon-high", null), {
+    modelId: "gemini-4-neon-high",
+    effortIgnored: false,
+  });
+  assert.equal(resolve("antigravity/Gemini-4-Neon-Low", null).modelId, "gemini-4-neon-low");
+  assert.equal(resolve("claude-sonnet-5-5", null).modelId, "claude-sonnet-5-5");
 });
 
 test("maps reasoning_effort onto the tier-suffixed agy variant", () => {
-  assert.equal(resolveAgyAcpModel("gemini-4-neon", "low", catalog), "gemini-4-neon-low");
-  assert.equal(resolveAgyAcpModel("gemini-4-argon", "high", catalog), "gemini-4-argon-high");
-  assert.equal(resolveAgyAcpModel("gemini-4-neon-high", "high", catalog), "gemini-4-neon-high");
+  assert.deepEqual(resolve("gemini-4-neon", "low"), {
+    modelId: "gemini-4-neon-low",
+    effortIgnored: false,
+  });
+  assert.equal(resolve("gemini-4-argon", "high").modelId, "gemini-4-argon-high");
+  assert.deepEqual(resolve("gemini-4-neon-high", "high"), {
+    modelId: "gemini-4-neon-high",
+    effortIgnored: false,
+  });
 });
 
 test("uses OmniRoute's documented default tier for a bare model id", () => {
-  assert.equal(resolveAgyAcpModel("gemini-4-argon", null, catalog), "gemini-4-argon-medium");
-  assert.equal(resolveAgyAcpModel("gemini-4-hydrogen", null, catalog), "gemini-4-hydrogen-high");
+  assert.equal(resolve("gemini-4-argon", null).modelId, "gemini-4-argon-medium");
+  assert.equal(resolve("gemini-4-hydrogen", null).modelId, "gemini-4-hydrogen-high");
 });
 
-test("rejects effort the model cannot honour instead of silently ignoring it", () => {
-  expectModelError("gemini-4-neon-high", "low", "agy_acp_unsupported_parameter");
-  expectModelError("gemini-4-neon", "medium", "agy_acp_unsupported_parameter");
-  expectModelError("claude-sonnet-5-5", "high", "agy_acp_unsupported_parameter");
-  expectModelError("gemini-4-neon", "turbo", "agy_acp_unsupported_parameter");
+// Prod 2026-12-15: Anthropic clients send output_config.effort "medium" to a combo pinned to
+// gemini-4-neon-high; the tier in the model id wins and the effort is disclosed as ignored.
+test("a tier-suffixed model id wins over a different reasoning_effort", () => {
+  assert.deepEqual(resolve("antigravity/gemini-4-neon-high", "medium"), {
+    modelId: "gemini-4-neon-high",
+    effortIgnored: true,
+  });
+  assert.deepEqual(resolve("gemini-4-neon-high", "low"), {
+    modelId: "gemini-4-neon-high",
+    effortIgnored: true,
+  });
+  assert.deepEqual(resolve("claude-sonnet-5-5", "high"), {
+    modelId: "claude-sonnet-5-5",
+    effortIgnored: true,
+  });
 });
 
-test("rejects models agy does not serve", () => {
-  expectModelError("gpt-9", null, "agy_acp_model_unavailable");
+test("an effort without its own variant clamps to the nearest available tier", () => {
+  // neon has low and high: medium sits between them, so the higher tier serves it.
+  assert.deepEqual(resolve("gemini-4-neon", "medium"), {
+    modelId: "gemini-4-neon-high",
+    effortIgnored: true,
+  });
+  for (const effort of ["none", "minimal"]) {
+    assert.deepEqual(resolve("gemini-4-neon", effort), {
+      modelId: "gemini-4-neon-low",
+      effortIgnored: true,
+    });
+  }
+  for (const effort of ["xhigh", "max"]) {
+    assert.deepEqual(resolve("gemini-4-argon", effort), {
+      modelId: "gemini-4-argon-high",
+      effortIgnored: true,
+    });
+  }
+});
+
+test("an unknown effort is ignored and the default tier serves", () => {
+  assert.deepEqual(resolve("gemini-4-argon", "turbo"), {
+    modelId: "gemini-4-argon-medium",
+    effortIgnored: true,
+  });
+  assert.deepEqual(resolve("gemini-4-neon-high", "turbo"), {
+    modelId: "gemini-4-neon-high",
+    effortIgnored: true,
+  });
+});
+
+test("rejects models agy does not serve, with or without effort", () => {
+  for (const effort of [null, "high", "none"]) {
+    assert.throws(
+      () => resolve("gpt-9", effort),
+      (error: unknown) =>
+        error instanceof AgyAcpBridgeError && error.code === "agy_acp_model_unavailable"
+    );
+  }
 });
 
 test("exposes reasoning_effort from the validated request", () => {

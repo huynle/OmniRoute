@@ -256,47 +256,70 @@ function modelUnavailable(): never {
   );
 }
 
+export type AgyAcpModelChoice = {
+  modelId: string;
+  /** The client's reasoning_effort did not select the served tier (disclosed as ignored). */
+  effortIgnored: boolean;
+};
+
+/** Efforts below agy's lowest tier: served by the lowest one available. */
+const BELOW_LOWEST_TIER = new Set(["none", "minimal"]);
+
+function effortRank(effort: string): number | null {
+  if (BELOW_LOWEST_TIER.has(effort)) return -1;
+  const rank = (AGY_EFFORT_TIERS as readonly string[]).indexOf(effort);
+  return rank >= 0 ? rank : null;
+}
+
 /**
- * Map an OmniRoute Antigravity model id (+ optional reasoning_effort) onto one
- * id from the session's live agy catalog. agy serves reasoning tiers as
- * separate tier-suffixed ids (`gemini-4-neon-high`), so effort selects the
- * variant; an effort the model cannot honour is rejected, never ignored.
+ * Map an OmniRoute Antigravity model id (+ optional reasoning_effort) onto one id from the
+ * session's live agy catalog. agy serves reasoning tiers as separate tier-suffixed ids
+ * (`gemini-4-neon-high`). A model id that names an existing variant wins over the effort:
+ * Anthropic clients send their own effort (output_config.effort, thinking budgets) to combos
+ * pinned to one tier (2026-12-15). For a bare id the effort selects the variant, clamped to the
+ * nearest tier agy offers (ties go to the higher one); an unknown effort is ignored. Anything
+ * the effort did not select is reported back, so the caller can disclose it.
  */
 export function resolveAgyAcpModel(
   requested: string,
   reasoningEffort: string | null,
   available: Array<{ modelId: string }>
-): string {
+): AgyAcpModelChoice {
   const ids = new Map(available.map((model) => [model.modelId.toLowerCase(), model.modelId]));
   const wanted = (requested.includes("/") ? requested.split("/").pop()! : requested)
     .trim()
     .toLowerCase();
   const tierOf = (id: string) => AGY_EFFORT_TIERS.find((tier) => id.endsWith(`-${tier}`)) ?? null;
-  if (reasoningEffort && !(AGY_EFFORT_TIERS as readonly string[]).includes(reasoningEffort)) {
-    unsupported("reasoning_effort");
-  }
+  const effort = reasoningEffort || null;
+  const rank = effort ? effortRank(effort) : null;
 
   const exact = ids.get(wanted);
-  if (exact) {
-    const tier = tierOf(wanted);
-    if (reasoningEffort && reasoningEffort !== tier) unsupported("reasoning_effort");
-    return exact;
-  }
-  if (reasoningEffort) {
-    const variant = ids.get(`${wanted}-${reasoningEffort}`);
-    if (variant) return variant;
-    if (AGY_EFFORT_TIERS.some((tier) => ids.has(`${wanted}-${tier}`))) {
-      unsupported("reasoning_effort");
+  if (exact) return { modelId: exact, effortIgnored: !!effort && effort !== tierOf(wanted) };
+
+  if (rank !== null) {
+    const variants = AGY_EFFORT_TIERS.map((tier, index) => ({
+      index,
+      id: ids.get(`${wanted}-${tier}`),
+    })).filter((variant): variant is { index: number; id: string } => !!variant.id);
+    if (variants.length > 0) {
+      const nearest = variants.reduce((best, variant) => {
+        const distance = Math.abs(variant.index - rank);
+        const bestDistance = Math.abs(best.index - rank);
+        return distance < bestDistance || (distance === bestDistance && variant.index > best.index)
+          ? variant
+          : best;
+      });
+      return { modelId: nearest.id, effortIgnored: nearest.index !== rank };
     }
-    modelUnavailable();
   }
+
   const alias = (ANTIGRAVITY_MODEL_ALIASES as Record<string, string>)[wanted];
   for (const candidate of [alias, `${wanted}-medium`, `${wanted}-high`]) {
     const id = candidate ? ids.get(candidate.toLowerCase()) : undefined;
-    if (id) return id;
+    if (id) return { modelId: id, effortIgnored: !!effort };
   }
   const prefixed = [...ids.entries()].find(([id]) => id.startsWith(`${wanted}-`) && tierOf(id));
-  if (prefixed) return prefixed[1];
+  if (prefixed) return { modelId: prefixed[1], effortIgnored: !!effort };
   modelUnavailable();
 }
 

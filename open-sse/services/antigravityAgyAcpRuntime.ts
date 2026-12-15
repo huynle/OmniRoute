@@ -154,8 +154,9 @@ export class AgyAcpConnectionRuntime {
 
   async chat(input: AgyAcpChatInput): Promise<Response> {
     try {
-      const turn = await this.prepareTurn(input);
-      const ignored = validateAgyAcpChatRequest(input.body).ignoredParameters;
+      const disclosed: string[] = [];
+      const turn = await this.prepareTurn(input, disclosed);
+      const ignored = [...validateAgyAcpChatRequest(input.body).ignoredParameters, ...disclosed];
       if (ignored.length > 0) {
         log.info("agy ACP accepted unenforced parameters", { parameters: ignored });
       }
@@ -169,7 +170,8 @@ export class AgyAcpConnectionRuntime {
     }
   }
 
-  private async prepareTurn(input: AgyAcpChatInput): Promise<AgyAcpTurn> {
+  /** `ignored` collects parameters accepted but not honoured while preparing the turn. */
+  private async prepareTurn(input: AgyAcpChatInput, ignored: string[]): Promise<AgyAcpTurn> {
     const validated = validateAgyAcpChatRequest(input.body);
     const plan = planAgyAcpTurn(input.body.messages);
     const key = scopeKey(input.scope);
@@ -236,11 +238,12 @@ export class AgyAcpConnectionRuntime {
     const conversation = await this.resolveWithClientTools(input.scope, side, catalog.length > 0);
     side.systemPromptAppend = validated.systemPromptAppend;
 
-    const modelId = resolveAgyAcpModel(
+    const { modelId, effortIgnored } = resolveAgyAcpModel(
       input.model,
       validated.reasoningEffort,
       conversation.availableModels
     );
+    if (effortIgnored) ignored.push("reasoning_effort");
     const currentModel = side.modelId ?? conversation.currentModelId;
     if (currentModel !== modelId) {
       await this.supervisor.setModel(conversation.sessionId, modelId);
