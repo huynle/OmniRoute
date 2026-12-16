@@ -317,7 +317,9 @@ export class AgyAcpTurn {
   }
 
   private isOwnBatch(rawInput: unknown): boolean {
-    if (!this.batchTool || this.phase !== "running") return false;
+    if (!this.batchTool || !(this.phase === "running" || this.isRetryWhileAwaiting())) {
+      return false;
+    }
     try {
       validateAgyAcpBatchCalls(rawInput, this.allowedTools(), this.options.parallelToolCalls);
       return true;
@@ -336,7 +338,26 @@ export class AgyAcpTurn {
     return tools.filter((tool) => names.has(asRecord(asRecord(tool).function).name));
   }
 
+  /**
+   * agy abandons an MCP call after ~3 minutes and the model submits the batch again, while the
+   * client is still running the first one (prod 2026-12-16). That call is approved and joins the
+   * pending batch instead of cancelling the cascade.
+   */
+  private isRetryWhileAwaiting(): boolean {
+    return this.phase === "awaiting_tools" && this.continuation !== null;
+  }
+
   private async onBatchCall(name: string, args: unknown): Promise<AgyAcpBrokerCallResult> {
+    const pending = this.continuation;
+    if (this.isRetryWhileAwaiting() && pending && name === this.batchTool?.name) {
+      try {
+        validateAgyAcpBatchCalls(args, this.allowedTools(), this.options.parallelToolCalls);
+      } catch {
+        return { text: "Client tools are not available right now.", isError: true };
+      }
+      log.info("agy re-submitted the pending client tool batch; joining it");
+      return this.awaitBatch(pending);
+    }
     if (this.phase !== "running" || !this.batchTool || name !== this.batchTool.name) {
       return { text: "Client tools are not available right now.", isError: true };
     }
@@ -372,6 +393,10 @@ export class AgyAcpTurn {
     this.continuation = continuation;
     this.phase = "awaiting_tools";
     this.push({ type: "tool_calls", toolCalls: continuation.openAiToolCalls });
+    return this.awaitBatch(continuation);
+  }
+
+  private async awaitBatch(continuation: AgyAcpToolContinuation): Promise<AgyAcpBrokerCallResult> {
     try {
       const batch = await continuation.result;
       return {

@@ -277,6 +277,50 @@ test("a continuation leg may end without text, unless a tool attempt was denied"
   }
 });
 
+// agy gives up on an MCP call after ~3 min (prod 2026-12-16: every denial came 184-195 s after
+// the last approved batch). The model then submits the same batch again while the client is
+// still running it; denying that cancelled the cascade and failed the turn as empty.
+test("a batch re-submitted while the client still runs the first one joins that batch", async () => {
+  let resubmit: () => void = () => {};
+  const resubmitted = new Promise<void>((resolve) => {
+    resubmit = resolve;
+  });
+  let retryReply: { text: string; isError: boolean } | null = null;
+  let retryApproved: boolean | null = null;
+  const { turn } = harness(async ({ options, broker, text }) => {
+    const rawInput = { calls: [{ name: "get_weather", arguments: { city: "Austin" } }] };
+    assert.equal(await options.onPermission?.({ rawInput }), true);
+    // agy abandons this call on its own MCP timeout; its result is never read.
+    void broker().onCall("submit_tool_batch", rawInput);
+    await resubmitted;
+    retryApproved = await options.onPermission?.({ title: "submit_tool_batch", rawInput });
+    if (!retryApproved) return { stopReason: "end_turn", usage: null };
+    retryReply = await broker().onCall("submit_tool_batch", rawInput);
+    text("Sunny.");
+    return { stopReason: "end_turn", usage: null };
+  });
+  turn.start();
+  const first = await collect(turn);
+  assert.equal(first.at(-1)?.type, "tool_calls");
+  resubmit();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(retryApproved, true);
+  assert.equal(turn.state, "awaiting_tools");
+  assert.deepEqual(turn.pendingToolCallIds, ["call_1"]);
+
+  turn.submitToolResults([{ toolCallId: "call_1", content: "sunny" }]);
+  const second = await collect(turn);
+  assert.deepEqual(second, [
+    { type: "text", text: "Sunny." },
+    { type: "done", stopReason: "end_turn", usage: null },
+  ]);
+  assert.ok(retryReply, "the re-submitted call must be answered");
+  assert.equal(retryReply.isError, false);
+  assert.deepEqual(JSON.parse(retryReply.text).results, [
+    { name: "get_weather", content: "sunny" },
+  ]);
+});
+
 test("a denied permission is logged at warn level with metadata only", async (t) => {
   const lines: string[] = [];
   for (const level of ["log", "info", "warn", "error", "debug"] as const) {
