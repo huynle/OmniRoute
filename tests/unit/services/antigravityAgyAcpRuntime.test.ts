@@ -713,3 +713,59 @@ test("two preload misses in a row still succeed on a bounded third session", asy
   assert.equal(response.status, 200, JSON.stringify(await response.clone().json()));
   assert.equal(sessionsCreated(profileDir), 3);
 });
+
+// OpenCode compaction (2026-12-16): the summary request got a tool call back, so OpenCode sent
+// its nudge as [..., summary prompt, nudge] without that reply. The user/tool history matched,
+// so the bridge reused the agy session holding the abandoned tool call, and the summary came
+// back in an old template. Only a strict continuation of a finished turn may reuse a session.
+test("a request after an abandoned tool batch starts a fresh session with the full request", async () => {
+  const { profileDir, runtime } = fixture();
+  fs.writeFileSync(
+    path.join(profileDir, "tool-plan.json"),
+    JSON.stringify({ calls: [{ name: "get_weather", arguments: { city: "Austin" } }] })
+  );
+  const compaction: JsonRecord[] = [
+    { role: "system", content: "You are a coding agent." },
+    { role: "user", content: "earlier work" },
+    { role: "assistant", content: "done earlier" },
+    { role: "user", content: "use tools if needed, then summarize the conversation above" },
+  ];
+  const first = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { messages: compaction, tools: [weatherTool] },
+  });
+  const choice = ((await json(first)).choices as JsonRecord[])[0];
+  assert.equal(choice.finish_reason, "tool_calls");
+
+  const nudge = "Return the summary as text using the exact section headings.";
+  const second = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { messages: [...compaction, { role: "user", content: nudge }], tools: [weatherTool] },
+  });
+  assert.equal(second.status, 200, JSON.stringify(await second.clone().json()));
+  assert.equal(sessionsCreated(profileDir), 2, "the abandoned session must not be reused");
+  const prompt = (prompts(profileDir).at(-1)?.params as JsonRecord).prompt as JsonRecord[];
+  const opening = prompt.map((block) => String(block.text)).join("\n");
+  assert.match(opening, /User:\nearlier work/);
+  assert.match(opening, /summarize the conversation above/);
+  assert.deepEqual(prompt.at(-1), { type: "text", text: nudge });
+});
+
+test("a tool-free request opens its session without the client-tool server", async () => {
+  const { profileDir, runtime } = fixture();
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { messages: [{ role: "user", content: "summarize" }] },
+  });
+  assert.equal(response.status, 200);
+  const opened = readFakeAgyLog(profileDir, "frames.jsonl").find(
+    (frame) => frame.method === "session/new"
+  );
+  assert.deepEqual((opened?.params as JsonRecord).mcpServers, []);
+});

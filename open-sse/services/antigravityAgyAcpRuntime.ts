@@ -204,6 +204,10 @@ export class AgyAcpConnectionRuntime {
       return turn;
     }
 
+    // Only a turn that finished leaves the agy session where the client's history says it is.
+    // A failed or abandoned one (a pending tool batch the client never answered, like OpenCode's
+    // compaction nudge on 2026-12-16) left output in it that the client never saw.
+    const previousFinished = !side.turn || side.turn.state === "done";
     if (side.turn && (side.turn.state === "done" || side.turn.state === "failed")) {
       // A paused turn can die with no HTTP leg attached (tool timeout, crash).
       this.markIdle(input.scope);
@@ -233,6 +237,7 @@ export class AgyAcpConnectionRuntime {
     const existing = this.registry.get(input.scope);
     const reuse =
       !!existing &&
+      previousFinished &&
       side.inputFingerprint === plan.historyFingerprint &&
       side.systemPromptAppend === validated.systemPromptAppend &&
       side.catalogKey === catalogKey;
@@ -313,7 +318,8 @@ export class AgyAcpConnectionRuntime {
     // The broker names the catalog file by its fingerprint, so a changed catalog is a new server
     // that agy must load and list; an unchanged one is reused, which is healthy.
     const catalogKey = side.catalogKey ?? "";
-    const options = { mcpServers: [side.binding.mcpServer] };
+    // A tool-free request gets no client-tool server at all, so agy offers the model none.
+    const options = { mcpServers: needsTools ? [side.binding.mcpServer] : [] };
     await this.supervisor.start();
     for (let attempt = 1; ; attempt += 1) {
       const known = this.registry.get(scope);
