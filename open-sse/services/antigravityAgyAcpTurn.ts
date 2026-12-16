@@ -27,7 +27,13 @@ export type AgyAcpTurnEvent =
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }
   | { type: "tool_calls"; toolCalls: AgyAcpOpenAiToolCall[] }
-  | { type: "done"; stopReason: string; usage: JsonRecord | null }
+  | {
+      type: "done";
+      stopReason: string;
+      usage: JsonRecord | null;
+      /** Largest context (tokens) one of agy's internal model calls sent, from `usage_update`. */
+      contextTokens?: number;
+    }
   | { type: "error"; error: AgyAcpBridgeError };
 
 export type AgyAcpTurnState = "created" | "running" | "awaiting_tools" | "done" | "failed";
@@ -142,6 +148,8 @@ export class AgyAcpTurn {
   private legHasText = false;
   /** Tool permissions denied during the current leg. */
   private legDenied = 0;
+  /** Largest `usage_update.used` seen during the prompt: the context of its biggest model call. */
+  private contextTokens = 0;
   private continued = false;
   /** 429 retry chains first seen (attempt 1) while this turn was running with no model output. */
   private readonly quotaChains = new Set<string>();
@@ -213,7 +221,12 @@ export class AgyAcpTurn {
           }
           this.finish();
           this.phase = "done";
-          this.push({ type: "done", stopReason: result.stopReason, usage: result.usage });
+          this.push({
+            type: "done",
+            stopReason: result.stopReason,
+            usage: result.usage,
+            ...(this.contextTokens > 0 ? { contextTokens: this.contextTokens } : {}),
+          });
         },
         (error: unknown) => {
           if (this.phase === "failed") return;
@@ -437,6 +450,13 @@ export class AgyAcpTurn {
 
   private onUpdate(update: JsonRecord): void {
     const kind = update.sessionUpdate;
+    if (kind === "usage_update") {
+      // agy 1.5.x: `used` is the context the next model call sends, of `size` (the window).
+      const used =
+        typeof update.used === "number" && Number.isFinite(update.used) ? update.used : 0;
+      if (used > this.contextTokens) this.contextTokens = Math.floor(used);
+      return;
+    }
     if (
       kind === "agent_message_chunk" ||
       kind === "agent_thought_chunk" ||

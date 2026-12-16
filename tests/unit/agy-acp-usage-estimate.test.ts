@@ -139,3 +139,70 @@ for (const stream of [false, true]) {
     assert.equal(usage?.prompt_tokens_details?.cached_tokens, 20_000, JSON.stringify(usage));
   });
 }
+
+// agy's final usage sums every internal model call of a prompt (a 548K-token context was
+// reported as 1.48M on 2026-12-16, and OpenCode compacted in a loop). prompt_tokens must be the
+// context actually sent, which agy reports per call in usage_update.
+for (const stream of [false, true]) {
+  const label = stream ? "streaming" : "non-streaming";
+
+  test(`${label}: prompt_tokens is the largest context agy sent, not its summed calls`, async () => {
+    const connectionId = `agy-usage-context-${label}`;
+    useScenario(connectionId, "context-usage");
+    const usage = await ask({ connectionId, stream, messages: conversation(200) });
+    assert.equal(usage?.prompt_tokens, 50_000, JSON.stringify(usage));
+    // Cached share of the summed calls (90K of 120K) applied to the real prompt.
+    assert.equal(usage?.prompt_tokens_details?.cached_tokens, 37_500, JSON.stringify(usage));
+    assert.equal(usage?.completion_tokens, 7, JSON.stringify(usage));
+    assert.equal(usage?.total_tokens, 50_007, JSON.stringify(usage));
+  });
+}
+
+async function askClaude({ connectionId, stream }) {
+  const body = {
+    model: "gemini-4-neon-high",
+    max_tokens: 1024,
+    stream,
+    system: "You are a coding agent.",
+    messages: conversation(200).filter((message) => message.role !== "system"),
+  };
+  const result = await handleChatCore({
+    body: structuredClone(body),
+    modelInfo: { provider: "antigravity", model: "gemini-4-neon-high", extendedContext: false },
+    credentials: { connectionId, providerSpecificData: { transport: "agy-acp" } },
+    log: noopLog(),
+    clientRawRequest: {
+      endpoint: "/v1/messages",
+      body: structuredClone(body),
+      headers: new Headers({ accept: stream ? "text/event-stream" : "application/json" }),
+    },
+    connectionId,
+    conversationId: `conv-${connectionId}-claude-${stream}`,
+    apiKeyInfo: { id: "key-agy-usage" },
+  });
+  assert.equal(result.success, true, JSON.stringify(result.error ?? result.status));
+  if (!stream) return (await result.response.json()).usage;
+  const usage = {};
+  for (const line of (await result.response.text()).split("\n")) {
+    if (!line.startsWith("data: ")) continue;
+    const event = JSON.parse(line.slice(6));
+    Object.assign(usage, event.message?.usage ?? {}, event.usage ?? {});
+  }
+  return usage;
+}
+
+for (const stream of [false, true]) {
+  const label = stream ? "streaming" : "non-streaming";
+
+  test(`${label} /v1/messages: input tokens are the context agy sent, not its summed calls`, async () => {
+    const connectionId = `agy-usage-context-claude-${label}`;
+    useScenario(connectionId, "context-usage");
+    const usage = await askClaude({ connectionId, stream });
+    const input =
+      (usage?.input_tokens ?? 0) +
+      (usage?.cache_read_input_tokens ?? 0) +
+      (usage?.cache_creation_input_tokens ?? 0);
+    assert.equal(input, 50_000, JSON.stringify(usage));
+    assert.equal(usage?.output_tokens, 7, JSON.stringify(usage));
+  });
+}

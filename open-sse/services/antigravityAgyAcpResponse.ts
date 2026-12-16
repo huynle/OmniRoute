@@ -1,7 +1,11 @@
+import { logger } from "../utils/logger.ts";
+
 import type { AgyAcpTurnEvent } from "./antigravityAgyAcpTurn.ts";
 import type { AgyAcpOpenAiToolCall } from "./antigravityAgyAcpTools.ts";
 
 type JsonRecord = Record<string, unknown>;
+
+const log = logger("AGY_ACP");
 
 export type AgyAcpCompletionMeta = {
   id: string;
@@ -15,6 +19,13 @@ export type AgyAcpOpenAiUsage = {
   total_tokens: number;
   prompt_tokens_details?: { cached_tokens: number };
   completion_tokens_details?: { reasoning_tokens: number };
+  /** agy's own totals, summed over every internal model call of the prompt. */
+  agy_cumulative_usage?: {
+    prompt_tokens: number;
+    cached_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+  };
 };
 
 type FinishReason = "stop" | "length" | "content_filter" | "tool_calls";
@@ -29,22 +40,52 @@ function count(value: unknown): number {
  * where reasoning_tokens is a breakdown of completion_tokens, not an addend.
  */
 export function mapAgyAcpUsage(
-  usage: JsonRecord | null | undefined
+  usage: JsonRecord | null | undefined,
+  contextTokens?: number
 ): AgyAcpOpenAiUsage | undefined {
   if (!usage) return undefined;
   // agy reports cache reads/writes beside inputTokens (total = input + cached + output);
   // OpenAI's prompt_tokens includes cached tokens, with cached_tokens as a breakdown.
-  const cached = count(usage.cachedReadTokens);
-  const prompt = count(usage.inputTokens) + cached + count(usage.cachedWriteTokens);
+  const summedCached = count(usage.cachedReadTokens);
+  const summedPrompt = count(usage.inputTokens) + summedCached + count(usage.cachedWriteTokens);
   const reasoning = count(usage.thoughtTokens);
   const completion = count(usage.outputTokens);
-  const total = count(usage.totalTokens) || prompt + completion;
+  const summedTotal = count(usage.totalTokens) || summedPrompt + completion;
+  // These are sums over every model call agy made for the prompt (one per internal step), so a
+  // long tool loop reports a multiple of its real context (1.48M for 548K, 2026-12-16). The
+  // prompt is the context of the largest call when agy reported it (usage_update), with the
+  // summed cache share applied to it.
+  const context = count(contextTokens);
+  if (!context || !summedPrompt || context >= summedPrompt) {
+    return {
+      prompt_tokens: summedPrompt,
+      completion_tokens: completion,
+      total_tokens: summedTotal,
+      ...(summedCached ? { prompt_tokens_details: { cached_tokens: summedCached } } : {}),
+      ...(reasoning ? { completion_tokens_details: { reasoning_tokens: reasoning } } : {}),
+    };
+  }
+  const cached = Math.round((context * summedCached) / summedPrompt);
+  // The response sanitizer drops unknown usage fields, so agy's sums are also logged.
+  log.info("agy usage: prompt reported as the largest call's context", {
+    contextTokens: context,
+    summedPromptTokens: summedPrompt,
+    summedCachedTokens: summedCached,
+    completionTokens: completion,
+    summedTotalTokens: summedTotal,
+  });
   return {
-    prompt_tokens: prompt,
+    prompt_tokens: context,
     completion_tokens: completion,
-    total_tokens: total,
+    total_tokens: context + completion,
     ...(cached ? { prompt_tokens_details: { cached_tokens: cached } } : {}),
     ...(reasoning ? { completion_tokens_details: { reasoning_tokens: reasoning } } : {}),
+    agy_cumulative_usage: {
+      prompt_tokens: summedPrompt,
+      cached_tokens: summedCached,
+      completion_tokens: completion,
+      total_tokens: summedTotal,
+    },
   };
 }
 
@@ -72,7 +113,7 @@ export async function buildAgyAcpCompletion(
       finish = "tool_calls";
     } else if (event.type === "done") {
       finish = finishReason(event.stopReason);
-      usage = mapAgyAcpUsage(event.usage);
+      usage = mapAgyAcpUsage(event.usage, event.contextTokens);
     } else if (event.type === "error") {
       throw event.error;
     }
@@ -149,7 +190,13 @@ export function streamAgyAcpCompletion(
         controller.close();
       } else if (event.type === "done") {
         controller.enqueue(
-          frame(chunk({}, finishReason(event.stopReason), mapAgyAcpUsage(event.usage)))
+          frame(
+            chunk(
+              {},
+              finishReason(event.stopReason),
+              mapAgyAcpUsage(event.usage, event.contextTokens)
+            )
+          )
         );
         controller.enqueue(encoder.encode("data: [DONE]\n\n"));
         controller.close();

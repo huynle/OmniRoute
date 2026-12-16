@@ -42,6 +42,34 @@ test("maps ACP usage onto OpenAI usage without double-counting thought tokens", 
   assert.equal(mapAgyAcpUsage(null), undefined);
 });
 
+test("reports the largest call's context as the prompt and keeps agy's sums aside", () => {
+  const summed = {
+    inputTokens: 30_000,
+    cachedReadTokens: 90_000,
+    outputTokens: 7,
+    thoughtTokens: 3,
+    totalTokens: 120_007,
+  };
+  assert.deepEqual(mapAgyAcpUsage(summed, 50_000), {
+    prompt_tokens: 50_000,
+    completion_tokens: 7,
+    total_tokens: 50_007,
+    prompt_tokens_details: { cached_tokens: 37_500 },
+    completion_tokens_details: { reasoning_tokens: 3 },
+    agy_cumulative_usage: {
+      prompt_tokens: 120_000,
+      cached_tokens: 90_000,
+      completion_tokens: 7,
+      total_tokens: 120_007,
+    },
+  });
+  // No context reported, or a context no smaller than the sums (one call): agy's figures as is.
+  for (const context of [undefined, 0, 120_000, 200_000]) {
+    assert.equal(mapAgyAcpUsage(summed, context)?.prompt_tokens, 120_000);
+    assert.equal(mapAgyAcpUsage(summed, context)?.agy_cumulative_usage, undefined);
+  }
+});
+
 test("builds a non-streaming completion with text and reasoning", async () => {
   const completion = await buildAgyAcpCompletion(
     events([

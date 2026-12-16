@@ -409,6 +409,25 @@ function handle(message) {
       }, 40);
       return;
     }
+    if (scenario === "context-usage") {
+      // Like official agy 1.5.x (verified 2026-12-16): usage_update carries the context the next
+      // model call sends (used of size), while the final usage sums every internal model call
+      // of the prompt (here three calls of 30K, 40K and 50K tokens).
+      for (const used of [30000, 50000, 40000]) {
+        send({
+          method: "session/update",
+          params: { sessionId: params.sessionId, update: { sessionUpdate: "usage_update", used, size: 1048576 } },
+        });
+      }
+      textUpdate(params.sessionId, "hello");
+      return send({
+        id: message.id,
+        result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 30000, cachedReadTokens: 90000, outputTokens: 7, thoughtTokens: 3, totalTokens: 120007 },
+        },
+      });
+    }
     send({
       method: "session/update",
       params: {

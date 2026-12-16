@@ -321,6 +321,23 @@ test("a batch re-submitted while the client still runs the first one joins that 
   ]);
 });
 
+test("the done event carries the largest context agy reported in usage_update", async () => {
+  const { turn } = harness(async ({ options, text }) => {
+    for (const used of [10_572, 30_000, 20_000]) {
+      options.onUpdate?.({ sessionUpdate: "usage_update", used, size: 1_048_576 });
+    }
+    text("Done.");
+    return { stopReason: "end_turn", usage: { inputTokens: 60_572 } };
+  });
+  turn.start();
+  assert.deepEqual((await collect(turn)).at(-1), {
+    type: "done",
+    stopReason: "end_turn",
+    usage: { inputTokens: 60_572 },
+    contextTokens: 30_000,
+  });
+});
+
 test("a denied permission is logged at warn level with metadata only", async (t) => {
   const lines: string[] = [];
   for (const level of ["log", "info", "warn", "error", "debug"] as const) {
