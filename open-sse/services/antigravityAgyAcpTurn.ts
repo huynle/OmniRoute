@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 
 import { logger } from "../utils/logger.ts";
 
+import { classify429 } from "./antigravity429Engine.ts";
+
 import type {
   AgyAcpBrokerBinding,
   AgyAcpBrokerCallResult,
@@ -121,6 +123,17 @@ function emptyTurn(detail: string): AgyAcpBridgeError {
   return error;
 }
 
+/**
+ * agy's own notice for a spent daily quota (2026-12-19): no upstream retries, just
+ * "\u26a0 Individual quota reached. ... Resets in 23h26m45s." as the turn's message text, then a
+ * normal end_turn. Only the start of a leg's text is checked, so an answer that mentions quotas
+ * later on is relayed as is.
+ */
+export function isAgyQuotaNotice(text: string): boolean {
+  const head = text.trimStart();
+  return head.startsWith("\u26a0") && classify429(head) === "quota_exhausted";
+}
+
 function defaultToolCallId(): string {
   return `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
 }
@@ -146,6 +159,8 @@ export class AgyAcpTurn {
   private legActive = false;
   /** Current leg (leg 1, or the leg after the latest tool results) produced visible text. */
   private legHasText = false;
+  /** Whitespace-only text that opened the leg, held until the first real text is checked. */
+  private legLead = "";
   /** Tool permissions denied during the current leg. */
   private legDenied = 0;
   /** Largest `usage_update.used` seen during the prompt: the context of its biggest model call. */
@@ -315,6 +330,7 @@ export class AgyAcpTurn {
     this.quotaChains.clear();
     this.continued = true;
     this.legHasText = false;
+    this.legLead = "";
     this.legDenied = 0;
     for (const result of results) {
       continuation.acceptResult(result.toolCallId, result.content, this.continuationGeneration);
@@ -477,7 +493,30 @@ export class AgyAcpTurn {
     const text = content.type === "text" && typeof content.text === "string" ? content.text : "";
     if (!text) return;
     if (kind === "agent_message_chunk") {
-      this.legHasText = true;
+      if (!this.legHasText) {
+        const opening = this.legLead + text;
+        if (!opening.trim()) {
+          this.legLead = opening;
+          return;
+        }
+        this.legLead = "";
+        if (isAgyQuotaNotice(opening)) {
+          const error = new AgyAcpBridgeError(
+            "Antigravity quota is exhausted for this account and model; try again later",
+            "agy_acp_quota_exhausted",
+            429
+          );
+          error.detail = opening.trim().slice(0, 300);
+          log.warn("agy answered with its quota notice; failing the turn", {
+            detail: error.detail,
+          });
+          this.fail(error);
+          return;
+        }
+        this.legHasText = true;
+        this.push({ type: "text", text: opening });
+        return;
+      }
       this.push({ type: "text", text });
     } else if (kind === "agent_thought_chunk") this.push({ type: "reasoning", text });
   }

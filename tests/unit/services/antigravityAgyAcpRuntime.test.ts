@@ -403,6 +403,44 @@ for (const stream of [true, false]) {
   });
 }
 
+// 2026-12-19: on a spent daily quota agy does not retry; it sends the notice as message text
+// and ends the turn normally. Relayed as a 200 answer, a combo never fell back.
+for (const scenario of ["quota-notice", "quota-lead-whitespace"]) {
+  for (const stream of [true, false]) {
+    test(`returns agy's quota notice as HTTP 429, not as an answer (${scenario}, stream=${stream})`, async () => {
+      const { runtime } = fixture(undefined, scenario);
+      const response = await runtime.chat({
+        scope,
+        model,
+        stream,
+        body: { model, stream, messages: [{ role: "user", content: "hi" }] },
+      });
+      assert.equal(response.status, 429);
+      const body = await json(response);
+      assert.equal(body.error.code, "agy_acp_quota_exhausted");
+      assert.doesNotMatch(JSON.stringify(body), /Individual quota reached/);
+    });
+  }
+}
+
+for (const [scenario, expected] of [
+  ["warning-answer", "\u26a0 Careful: this deletes files."],
+  ["quota-mention", "Sure. \u26a0 Individual quota reached is what Antigravity prints."],
+]) {
+  test(`relays an answer that only looks like the quota notice (${scenario})`, async () => {
+    const { runtime } = fixture(undefined, scenario);
+    const response = await runtime.chat({
+      scope,
+      model,
+      stream: false,
+      body: { model, messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(response.status, 200);
+    const body = await json(response);
+    assert.equal(body.choices[0].message.content, expected);
+  });
+}
+
 test("a slow stream still gets its 200 headers after the bounded hold", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-runtime-"));
   roots.push(root);

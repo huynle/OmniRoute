@@ -389,6 +389,30 @@ function handle(message) {
       // The end comes a moment later, so the client has already seen the thought.
       return void setTimeout(() => send({ id: message.id, result: { stopReason: "end_turn", usage: { inputTokens: 5, outputTokens: 4, thoughtTokens: 4, totalTokens: 9 } } }), 300);
     }
+    if (scenario === "quota-notice") {
+      // Like official agy on 2026-12-19 once the account's daily quota is gone: no retries, the
+      // notice arrives as the turn's message text, then a normal end_turn.
+      textUpdate(
+        params.sessionId,
+        "\n\u26a0 Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 23h26m45s.\n"
+      );
+      return void setTimeout(() => send({ id: message.id, result: { stopReason: "end_turn", usage: null } }), 50);
+    }
+    if (scenario === "quota-lead-whitespace") {
+      // The same notice with its leading newline in a chunk of its own.
+      textUpdate(params.sessionId, "\n");
+      textUpdate(params.sessionId, "\u26a0 Individual quota reached. Resets in 23h26m45s.\n");
+      return void setTimeout(() => send({ id: message.id, result: { stopReason: "end_turn", usage: null } }), 50);
+    }
+    if (scenario === "warning-answer" || scenario === "quota-mention") {
+      // Real answers that only look like the notice: a warning sign, or the words mid-reply.
+      if (scenario === "warning-answer") textUpdate(params.sessionId, "\u26a0 Careful: this deletes files.");
+      else {
+        textUpdate(params.sessionId, "Sure. ");
+        textUpdate(params.sessionId, "\u26a0 Individual quota reached is what Antigravity prints.");
+      }
+      return void setTimeout(() => send({ id: message.id, result: { stopReason: "end_turn", usage: null } }), 50);
+    }
     if (scenario === "quota-429") {
       // Like official agy 1.5.19 on an exhausted quota: nothing over ACP, retry lines in its
       // own log file (named by pid under $HOME/.gemini/antigravity-cli/log), until cancelled.
