@@ -807,3 +807,76 @@ test("a tool-free request opens its session without the client-tool server", asy
   );
   assert.deepEqual((opened?.params as JsonRecord).mcpServers, []);
 });
+
+// 2026-12-19: one agy process kept 242 sessions, each with its mcp-shim (~2.5 GB), until the
+// pod's memory guard shed all chat traffic. agy now restarts once it opened enough sessions.
+function frames(profileDir: string, method: string) {
+  return readFakeAgyLog(profileDir, "frames.jsonl").filter((frame) => frame.method === method);
+}
+
+test("restarts agy once it opened enough sessions, and an idle conversation resumes", async () => {
+  const { profileDir, runtime } = fixture(undefined, "normal", { recycleAfterSessions: 2 });
+  const ask = (conversationId: string, messages: JsonRecord[]) =>
+    runtime.chat({
+      scope: { ...scope, conversationId },
+      model,
+      stream: false,
+      body: { messages },
+    });
+  assert.equal((await ask("conv-a", [{ role: "user", content: "hi" }])).status, 200);
+  assert.equal((await ask("conv-b", [{ role: "user", content: "hi" }])).status, 200);
+  const sessionA = (frames(profileDir, "session/prompt")[0].params as JsonRecord).sessionId;
+  assert.equal(runtime.supervisor.generation, 1);
+
+  const resumed = await ask("conv-a", [
+    { role: "user", content: "hi" },
+    { role: "assistant", content: "hello" },
+    { role: "user", content: "again" },
+  ]);
+  assert.equal(resumed.status, 200);
+  assert.equal(runtime.supervisor.generation, 2, "a new agy process");
+  assert.equal(frames(profileDir, "initialize").length, 2);
+  const loads = frames(profileDir, "session/load");
+  assert.deepEqual(
+    loads.map((frame) => (frame.params as JsonRecord).sessionId),
+    [sessionA],
+    "the idle conversation is loaded into the new process, not restarted"
+  );
+  const lastPrompt = frames(profileDir, "session/prompt").at(-1)?.params as JsonRecord;
+  assert.deepEqual(lastPrompt.prompt, [{ type: "text", text: "again" }]);
+});
+
+test("never restarts agy under a running turn; past the hard cap new work is a local 424 a combo falls back on", async () => {
+  const { runtime } = fixture(undefined, "slow", {
+    recycleAfterSessions: 1,
+    recycleHardCapSessions: 2,
+    streamHeaderHoldMs: 50,
+  });
+  const open = (conversationId: string) =>
+    runtime.chat({
+      scope: { ...scope, conversationId },
+      model,
+      stream: true,
+      body: { stream: true, messages: [{ role: "user", content: "hi" }] },
+    });
+  const first = await open("conv-a");
+  assert.equal(first.status, 200);
+  // Due for a restart, but conv-a is mid-turn: admitted below the hard cap, agy kept.
+  const second = await open("conv-b");
+  assert.equal(second.status, 200);
+  assert.equal(runtime.supervisor.generation, 1);
+  assert.equal(runtime.supervisor.isRunning, true);
+
+  const refused = await open("conv-c");
+  assert.equal(refused.status, 424);
+  assert.equal((await json(refused)).error.code, "agy_acp_recycling");
+  assert.equal(runtime.supervisor.isRunning, true, "the running turns are not cut off");
+
+  await first.body?.cancel();
+  await second.body?.cancel();
+  const deadline = Date.now() + 2_000;
+  while (runtime.supervisor.isRunning && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(runtime.supervisor.isRunning, false, "agy stops once the last turn ended");
+});

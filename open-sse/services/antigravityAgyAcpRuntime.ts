@@ -227,6 +227,23 @@ export class AgyAcpConnectionRuntime {
       this.markIdle(input.scope);
     }
 
+    // Held until the turn's prompt holds agy itself, so a restart never cuts the setup short.
+    const release = this.supervisor.acquire();
+    try {
+      return await this.startTurn(input, side, plan, validated, previousFinished, ignored);
+    } finally {
+      release();
+    }
+  }
+
+  private async startTurn(
+    input: AgyAcpChatInput,
+    side: ConversationSide,
+    plan: ReturnType<typeof planAgyAcpTurn>,
+    validated: ReturnType<typeof validateAgyAcpChatRequest>,
+    previousFinished: boolean,
+    ignored: string[]
+  ): Promise<AgyAcpTurn> {
     const catalog = agyAcpBrokerCatalog(
       buildAgyAcpBatchTool(input.body.tools, {
         parallelToolCalls: validated.parallelToolCalls,
@@ -529,8 +546,13 @@ export class AgyAcpConnectionRuntime {
   }
 
   /** OpenAI image generation/edits through agy's image tool (see antigravityAgyAcpImages.ts). */
-  generateImages(input: AgyAcpImageInput): Promise<AgyAcpImageResult> {
-    return generateAgyAcpImages(this.supervisor, this.options.profileDir, input);
+  async generateImages(input: AgyAcpImageInput): Promise<AgyAcpImageResult> {
+    const release = this.supervisor.acquire();
+    try {
+      return await generateAgyAcpImages(this.supervisor, this.options.profileDir, input);
+    } finally {
+      release();
+    }
   }
 
   async dispose(): Promise<void> {

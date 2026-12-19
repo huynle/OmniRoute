@@ -8,9 +8,22 @@ import {
   parseAgyAcpRetryLine,
   type AgyAcpUpstreamRetry,
 } from "./antigravityAgyAcpLog.ts";
+import { logger } from "../utils/logger.ts";
+
+const log = logger("AGY_ACP");
 
 const ACP_PROTOCOL_VERSION = 1;
 const DEFAULT_STARTUP_TIMEOUT_MS = 60_000;
+/**
+ * agy keeps every session it opened, with its client-tool server (one mcp-shim process, ~10 MB),
+ * for the life of its process; OmniRoute never closes one. On 2026-12-19 a single agy
+ * held 242 shims (~2.5 GB) and the pod's memory guard shed all chat traffic. So agy is restarted
+ * once it has opened this many sessions and no work is in flight; idle conversations reload
+ * into the new process with session/load.
+ */
+const DEFAULT_RECYCLE_AFTER_SESSIONS = 50;
+/** Past this many, new work is refused (retryable) until the work in flight ends and agy restarts. */
+const DEFAULT_RECYCLE_HARD_CAP_SESSIONS = 100;
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
 const AGY_ACP_AUTH_METHOD = "oauth-personal";
 
@@ -62,6 +75,10 @@ export type AgyAcpSupervisorOptions = {
   requestTimeoutMs?: number;
   /** Poll interval for agy's own log (silent upstream retries). Tests shorten it. */
   logPollIntervalMs?: number;
+  /** Restart agy once it has opened this many sessions and nothing is in flight. */
+  recycleAfterSessions?: number;
+  /** Refuse new work past this many sessions until agy could restart. */
+  recycleHardCapSessions?: number;
 };
 
 type PendingRequest = {
@@ -201,6 +218,10 @@ export class AgyAcpSupervisor {
   private logTail: AgyAcpLogTail | null = null;
   private terminallyDisposed = false;
   private processGeneration = 0;
+  /** Sessions this agy process opened (session/new and session/load). */
+  private sessionsOpened = 0;
+  /** Work in flight on this agy process: turns being prepared, prompts, image requests. */
+  private leases = 0;
 
   constructor(private readonly options: AgyAcpSupervisorOptions) {}
 
@@ -259,6 +280,7 @@ export class AgyAcpSupervisor {
     this.child = child;
     this.stdoutBuffer = "";
     this.processGeneration += 1;
+    this.sessionsOpened = 0;
     this.startLogTail(child);
 
     child.stdin.on("error", () => {});
@@ -339,6 +361,7 @@ export class AgyAcpSupervisor {
   async createSession(options: AgyAcpSessionOptions = {}): Promise<AgyAcpSession> {
     await this.start();
     const result = await this.request("session/new", this.buildSessionParams(options));
+    this.sessionsOpened += 1;
     return readSession(result);
   }
 
@@ -348,6 +371,7 @@ export class AgyAcpSupervisor {
       sessionId,
       ...this.buildSessionParams(options),
     });
+    this.sessionsOpened += 1;
     return readSession(result);
   }
 
@@ -381,6 +405,24 @@ export class AgyAcpSupervisor {
       onPermission?: AgyAcpPermissionHandler;
       timeoutMs?: number;
     } = {}
+  ): Promise<AgyAcpPromptResult> {
+    const release = this.hold();
+    try {
+      return await this.runPrompt(sessionId, prompt, options);
+    } finally {
+      release();
+    }
+  }
+
+  private async runPrompt(
+    sessionId: string,
+    prompt: JsonRecord[],
+    options: {
+      signal?: AbortSignal | null;
+      onUpdate?: UpdateListener;
+      onPermission?: AgyAcpPermissionHandler;
+      timeoutMs?: number;
+    }
   ): Promise<AgyAcpPromptResult> {
     await this.start();
     if (options.signal?.aborted) {
@@ -617,6 +659,65 @@ export class AgyAcpSupervisor {
       this.child = null;
       this.handshake = null;
     }
+    if (!child.killed) child.kill("SIGTERM");
+  }
+
+  /**
+   * Admit new work (a chat turn or an image request) on this agy process. agy restarts first
+   * when it has opened enough sessions and nothing is in flight; past the hard cap the work is
+   * refused until it can. Call the returned function once the work no longer needs agy; a turn
+   * hands over to its prompt, which holds agy on its own.
+   */
+  acquire(): () => void {
+    if (this.recycleDue()) {
+      if (this.leases === 0) this.recycle();
+      else if (this.sessionsOpened >= this.hardCap()) {
+        throw bridgeError(
+          "Antigravity ACP is restarting to release its sessions; retry shortly",
+          "agy_acp_recycling",
+          503
+        );
+      }
+    }
+    return this.hold();
+  }
+
+  private hold(): () => void {
+    this.leases += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.leases -= 1;
+      if (this.leases === 0 && this.recycleDue()) this.recycle();
+    };
+  }
+
+  private recycleDue(): boolean {
+    const after = this.options.recycleAfterSessions ?? DEFAULT_RECYCLE_AFTER_SESSIONS;
+    return this.child !== null && after > 0 && this.sessionsOpened >= after;
+  }
+
+  private hardCap(): number {
+    const after = this.options.recycleAfterSessions ?? DEFAULT_RECYCLE_AFTER_SESSIONS;
+    return Math.max(
+      after,
+      this.options.recycleHardCapSessions ?? DEFAULT_RECYCLE_HARD_CAP_SESSIONS
+    );
+  }
+
+  /** Stop agy (and every mcp-shim it holds) while idle; the next start() spawns a new one. */
+  private recycle(): void {
+    const child = this.child;
+    if (!child) return;
+    log.info("restarting agy to release its sessions", {
+      sessions: this.sessionsOpened,
+      generation: this.processGeneration,
+    });
+    this.handleProcessExit(
+      child,
+      bridgeError("Antigravity ACP process was restarted", "agy_acp_process_recycled", 503)
+    );
     if (!child.killed) child.kill("SIGTERM");
   }
 
