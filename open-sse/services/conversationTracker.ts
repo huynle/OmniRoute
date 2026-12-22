@@ -64,7 +64,8 @@ export interface ResolveConversationIdInput {
   body: JsonRecord | null | undefined;
   model: string | null;
   apiKeyId: string | null;
-  /** Raw `x-omniroute-session-id` header value, if the client supplied one. */
+  /** Raw client-pinned conversation id header (`x-omniroute-session-id`, else
+   * `x-opencode-session-id`; see resolveConversationIdHeader), if the client supplied one. */
   clientSessionIdHeader: string | null;
   /**
    * The client's own session id (`x-claude-code-session-id`, `session_id`, Claude's
@@ -493,6 +494,25 @@ export function findReconnectMatch(
 // ── Orchestration ─────────────────────────────────────────────────────────
 
 const MAX_STORED_ID_LENGTH = 128;
+
+/**
+ * Headers whose value IS the conversation id: resolveConversationId short-circuits on them
+ * (touchOrCreateExternalConversation) and never walks a fingerprint bucket or inserts turn
+ * nodes. `x-omniroute-session-id` is OmniRoute's own; OpenCode sends its own session id as
+ * `x-opencode-session-id` on every request (one per session, subagents included). Never add
+ * `x-opencode-session`, `x-session-affinity` or `X-Session-Id` here: OpenCode sets those to
+ * the ROOT session, so they would merge every subagent into its parent's conversation.
+ */
+const CONVERSATION_ID_HEADERS = ["x-omniroute-session-id", "x-opencode-session-id"];
+
+/** The client-pinned conversation id from the request headers, or null. */
+export function resolveConversationIdHeader(headers: Headers | null | undefined): string | null {
+  for (const name of CONVERSATION_ID_HEADERS) {
+    const value = headers?.get(name)?.trim();
+    if (value) return value;
+  }
+  return null;
+}
 
 // Only identifiers known to stay the same for a whole client session. A per-request id
 // here would put every request in its own bucket and mint a conversation each time.

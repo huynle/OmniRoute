@@ -155,6 +155,7 @@ import { discardServerOnlyBodyFields } from "./chat/serverOnlyBodyFields.ts";
 import {
   resolveClientSessionId,
   resolveConversationId,
+  resolveConversationIdHeader,
 } from "@omniroute/open-sse/services/conversationTracker.ts";
 import { isRequestShapeError } from "../services/requestShape";
 import {
@@ -957,7 +958,7 @@ async function handleAdmittedChat(
   // incoming HTTP request, before combo dispatch / credential retries, so
   // every attempt for this request shares the same id and the
   // agentic_conversations row is only touched once.
-  const clientConversationHeader = request.headers.get("x-omniroute-session-id")?.trim() || null;
+  const clientConversationHeader = resolveConversationIdHeader(request.headers);
   let conversationId: string | null = null;
   try {
     ({ conversationId } = await resolveConversationId({
