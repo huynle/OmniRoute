@@ -189,3 +189,65 @@ test("resolveClientSessionId reads the stable client session identifiers only", 
   );
   assert.equal(resolveClientSessionId(null, { metadata: { user_id: "not json" } }), null);
 });
+
+test("resolveConversationIdHeader pins the conversation to OpenCode's own session id, never the root session", async () => {
+  const { resolveConversationIdHeader } =
+    await import("../../open-sse/services/conversationTracker.ts");
+  // OpenCode (packages/core/src/session/model-request.ts) on a subagent request: its own
+  // session id, plus the root session as x-opencode-session / x-session-affinity / X-Session-Id.
+  const subagent = new Headers({
+    "x-opencode-session-id": "ses_child",
+    "x-opencode-session": "ses_root",
+    "x-session-affinity": "ses_root",
+    "X-Session-Id": "ses_root",
+  });
+  assert.equal(resolveConversationIdHeader(subagent), "ses_child");
+  assert.equal(
+    resolveConversationIdHeader(
+      new Headers({ "x-omniroute-session-id": "pinned", "x-opencode-session-id": "ses_child" })
+    ),
+    "pinned",
+    "x-omniroute-session-id keeps precedence"
+  );
+  assert.equal(
+    resolveConversationIdHeader(new Headers({ "x-opencode-session": "ses_root" })),
+    null
+  );
+  assert.equal(
+    resolveConversationIdHeader(new Headers({ "x-session-affinity": "ses_root" })),
+    null
+  );
+  assert.equal(resolveConversationIdHeader(new Headers({ "x-opencode-session-id": "  " })), null);
+  assert.equal(resolveConversationIdHeader(null), null);
+});
+
+test("an OpenCode request with x-opencode-session-id records no turn nodes and walks no bucket", async () => {
+  const { resolveConversationIdHeader, resolveClientSessionId } =
+    await import("../../open-sse/services/conversationTracker.ts");
+  const headers = new Headers({
+    "x-opencode-session-id": "ses_opencode_pinned",
+    "x-opencode-session": "ses_opencode_root",
+    "x-session-affinity": "ses_opencode_root",
+  });
+  const body = { model: MODEL, tools: TOOLS, messages: [{ role: "user", content: "pinned turn" }] };
+  const nodesBefore = (
+    core.getDbInstance().prepare("SELECT COUNT(*) AS c FROM conversation_turn_nodes").get() as {
+      c: number;
+    }
+  ).c;
+  const result = await resolveConversationId({
+    body,
+    model: MODEL,
+    apiKeyId: API_KEY_ID,
+    clientSessionIdHeader: resolveConversationIdHeader(headers),
+    clientSessionId: resolveClientSessionId(headers, body),
+    correlationId: nextCorrelationId(),
+  });
+  assert.equal(result.conversationId, "ses_opencode_pinned");
+  const nodesAfter = (
+    core.getDbInstance().prepare("SELECT COUNT(*) AS c FROM conversation_turn_nodes").get() as {
+      c: number;
+    }
+  ).c;
+  assert.equal(nodesAfter, nodesBefore);
+});
