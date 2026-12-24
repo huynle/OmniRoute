@@ -113,14 +113,45 @@ function findSuffixBlocks(
 // ─── suffix index (cross-message dedup) ──────────────────────────────────────
 
 interface SuffixStart {
-  /** Equal ids mean equal suffix text, across every text of one {@link indexSuffixes} call. */
-  id: number;
+  /** Equal suffix text always has an equal id, across every text of one call. */
+  id: number | string;
   /** Character offset of the suffix in its text. */
   offset: number;
 }
 
-/** Ids stay below 2^24 (the size limit of a V8 Map), so a packed pair is a safe integer. */
+/**
+ * Most lines (all texts together) that {@link indexSuffixes} numbers. It has to number every
+ * line, while {@link hashSuffixes} only reads the first MAX_SUFFIX_STARTS / MAX_TOTAL_BLOCK_BYTES
+ * of a text, so with very many short lines the numbering is the slower of the two.
+ */
+const MAX_INDEXED_LINES = 500_000;
+
+/** Ids never exceed MAX_INDEXED_LINES, so a packed (rest, line) pair is a safe integer. */
 const SUFFIX_ID_BASE = 2 ** 26;
+
+/**
+ * V8 hashes a longer string by its length alone, so many long lines of one length would turn
+ * every Map lookup into a comparison with all of them.
+ */
+const MAX_LINE_KEY_CHARS = 16_383;
+
+/** Stops counting at the limit: a huge text must not be read, or split, just to be refused. */
+function hasMoreLinesThan(texts: string[], limit: number): boolean {
+  let lines = 0;
+  for (const text of texts) {
+    lines++;
+    for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) {
+      if (++lines > limit) return true;
+    }
+  }
+  return lines > limit;
+}
+
+/** Map key of a long line. UTF-16 bytes: UTF-8 encodes every lone surrogate the same way. */
+function longLineKey(line: string): string {
+  const digest = crypto.createHash("sha256").update(Buffer.from(line, "utf16le")).digest("hex");
+  return `${line.length}:${digest}`;
+}
 
 /**
  * Number the suffix blocks of every text without building them. A suffix is its first line
@@ -133,19 +164,27 @@ const SUFFIX_ID_BASE = 2 ** 26;
  */
 function indexSuffixes(texts: string[], minBlockChars: number): SuffixStart[][] {
   const lineIds = new Map<string, number>();
+  const longLineIds = new Map<string, number>();
   const suffixIds = new Map<number, number>();
+
+  const lineIdOf = (line: string): number => {
+    const isLong = line.length > MAX_LINE_KEY_CHARS;
+    const ids = isLong ? longLineIds : lineIds;
+    const key = isLong ? longLineKey(line) : line;
+    let id = ids.get(key);
+    if (id === undefined) {
+      id = lineIds.size + longLineIds.size + 1;
+      ids.set(key, id);
+    }
+    return id;
+  };
 
   return texts.map((text) => {
     const lines = text.split("\n");
     const ids = new Array<number>(lines.length);
     let id = 0; // the empty suffix
     for (let i = lines.length - 1; i >= 0; i--) {
-      let lineId = lineIds.get(lines[i]);
-      if (lineId === undefined) {
-        lineId = lineIds.size + 1;
-        lineIds.set(lines[i], lineId);
-      }
-      const pair = id * SUFFIX_ID_BASE + lineId;
+      const pair = id * SUFFIX_ID_BASE + lineIdOf(lines[i]);
       id = suffixIds.get(pair) ?? suffixIds.size + 1;
       suffixIds.set(pair, id);
       ids[i] = id;
@@ -165,6 +204,16 @@ function indexSuffixes(texts: string[], minBlockChars: number): SuffixStart[][] 
     }
     return starts;
   });
+}
+
+/** The same candidates as {@link indexSuffixes}, found by joining and hashing each block. */
+function hashSuffixes(texts: string[], minBlockChars: number): SuffixStart[][] {
+  return texts.map((text) =>
+    findSuffixBlocks(text.split("\n"), minBlockChars).map(({ block }) => ({
+      id: hashBlock(block),
+      offset: text.length - block.length,
+    }))
+  );
 }
 
 // ─── two-pass dedup on message texts ─────────────────────────────────────────
@@ -281,14 +330,13 @@ function dedupMessageTexts(
 
   // Multi-message case: apply cross-turn dedup.
   // Pass 1: number every suffix block and record the first message that owns each one.
-  const suffixes = indexSuffixes(
-    msgTexts.map(({ text }) => text),
-    minBlockChars
-  );
-  const firstOwner = new Map<number, number>();
-  msgTexts.forEach(({ msgIdx }, slot) => {
-    for (const { id } of suffixes[slot]) {
-      if (!firstOwner.has(id)) firstOwner.set(id, msgIdx);
+  const texts = msgTexts.map(({ text }) => text);
+  const listSuffixes = hasMoreLinesThan(texts, MAX_INDEXED_LINES) ? hashSuffixes : indexSuffixes;
+  const suffixes = listSuffixes(texts, minBlockChars);
+  const firstOwner = new Map<SuffixStart["id"], { slot: number; offset: number }>();
+  suffixes.forEach((starts, slot) => {
+    for (const { id, offset } of starts) {
+      if (!firstOwner.has(id)) firstOwner.set(id, { slot, offset });
     }
   });
 
@@ -297,8 +345,13 @@ function dedupMessageTexts(
   // reads to the model as a lost read, and it reads the file again another way.
   msgTexts.forEach(({ msgIdx, messageIndex, text }, slot) => {
     if (messageIndex >= currentTurnStart) return;
-    // Starts are in text order, so the first match is the longest block.
-    const duplicate = suffixes[slot].find(({ id }) => (firstOwner.get(id) as number) < msgIdx);
+    // Starts are in text order, so the first match is the longest block. Comparing the text
+    // guards against a hash collision substituting a marker for the wrong block.
+    const duplicate = suffixes[slot].find(({ id, offset }) => {
+      const owner = firstOwner.get(id);
+      if (!owner || owner.slot >= slot) return false;
+      return texts[owner.slot].slice(owner.offset) === text.slice(offset);
+    });
     if (!duplicate) return;
 
     const block = text.slice(duplicate.offset);
