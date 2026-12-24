@@ -22,6 +22,8 @@ type Msg = { role: string; content: string | Part[] | null };
 const MIN_BLOCK_LINES = 3;
 const MAX_SUFFIX_STARTS = 2000;
 const MAX_TOTAL_BLOCK_BYTES = 8 * 1024 * 1024;
+const MAX_INDEXED_LINES = 500_000;
+const MAX_LINE_KEY_CHARS = 16_383;
 
 const MARKER = /\[dedup:ref sha=[0-9a-f]{24}\]/;
 const sha24 = (text: string) => crypto.createHash("sha256").update(text).digest("hex").slice(0, 24);
@@ -126,15 +128,15 @@ function seeded(seed: number): (below: number) => number {
   };
 }
 
-/** Bytes and calls that go through crypto.createHash while `fn` runs. */
+/** Calls, and characters or bytes, that go through crypto.createHash while `fn` runs. */
 function measureHashing(fn: () => void): { calls: number; chars: number } {
   const work = { calls: 0, chars: 0 };
   const original = crypto.createHash;
   const spy = mock.method(crypto, "createHash", (...args: Parameters<typeof original>) => {
     const hash = original(...args);
-    const update = hash.update.bind(hash) as (data: string) => crypto.Hash;
+    const update = hash.update.bind(hash) as (data: string | Buffer) => crypto.Hash;
     work.calls++;
-    hash.update = ((data: string) => {
+    hash.update = ((data: string | Buffer) => {
       work.chars += data.length;
       return update(data);
     }) as typeof hash.update;
@@ -425,5 +427,91 @@ describe("session-dedup linear pass: work done", () => {
       const block = messages[0].content as string;
       assert.deepEqual(hashing(messages), { calls: 1, chars: block.length });
     }
+  });
+});
+
+// ─── very many lines, very long lines ─────────────────────────────────────────
+
+describe("session-dedup linear pass: line count and line length", () => {
+  /** A duplicate block plus empty lines, `totalLines` in all texts together. */
+  const withLines = (totalLines: number): Msg[] => {
+    const filler = totalLines - 2 * BLOCK.split("\n").length - 1;
+    return [
+      { role: "user", content: BLOCK },
+      { role: "user", content: `h\n${BLOCK}` },
+      { role: "user", content: "\n".repeat(filler - 1) },
+      CLOSE_TURN,
+    ];
+  };
+
+  it("numbers lines up to MAX_INDEXED_LINES and falls back to the bounded scan above it", () => {
+    // Numbering hashes only the replaced block; the bounded scan hashes every candidate.
+    for (const [lines, numbered] of [
+      [MAX_INDEXED_LINES, true],
+      [MAX_INDEXED_LINES + 1, false],
+    ] as const) {
+      const messages = withLines(lines);
+      const texts = messages.flatMap(({ content }) => (typeof content === "string" ? content : []));
+      assert.equal(texts.join("\n").split("\n").length, lines);
+      const { calls } = measureHashing(() => void run(messages));
+      assert.equal(calls === 1, numbered, `${lines} lines: ${calls} hash calls`);
+      const out = runChecked(messages);
+      assert.equal(out[1].content, `h\n${markerFor(BLOCK)}`);
+    }
+  });
+
+  it("matches the reference above the limit on repeats, surrogates and the current turn", () => {
+    const [, , filler] = withLines(MAX_INDEXED_LINES + 1);
+    const lone = (unit: string) => `${"p".repeat(90)}\nq\n${unit}`;
+    const out = runChecked([
+      filler,
+      { role: "user", content: `intro\n${BLOCK}` },
+      { role: "user", content: `${BLOCK}\nmiddle\n${BLOCK}` },
+      { role: "user", content: lone("\ud83d") },
+      { role: "user", content: lone("\ude00") },
+      CLOSE_TURN,
+      { role: "user", content: `again\n${BLOCK}` },
+    ]);
+    assert.equal(out[2].content, `${markerFor(BLOCK)}\nmiddle\n${BLOCK}`);
+    assert.equal(out[4].content, lone("\ude00"), "equal hashes, different text: not a duplicate");
+    assert.equal(out[6].content, `again\n${BLOCK}`);
+  });
+
+  it("keys lines above MAX_LINE_KEY_CHARS by digest, so equal lengths stay apart", () => {
+    // V8 hashes these by length only: as plain Map keys, each lookup compares with all others.
+    const count = 60;
+    const lines = (length: number, tag: string) =>
+      Array.from({ length: count }, (_, i) => `${"x".repeat(length - 6)}${tag}${i + 10000}`);
+    for (const [length, digests] of [
+      [MAX_LINE_KEY_CHARS, 0],
+      [MAX_LINE_KEY_CHARS + 1, 2 * count],
+    ] as const) {
+      const messages: Msg[] = [
+        { role: "user", content: lines(length, "a").join("\n") },
+        { role: "user", content: lines(length, "b").join("\n") },
+        CLOSE_TURN,
+      ];
+      assert.deepEqual(
+        measureHashing(() => void run(messages)),
+        {
+          calls: digests,
+          chars: digests * length * 2,
+        }
+      );
+      assert.equal(run(messages).compressed, false);
+    }
+  });
+
+  it("dedups long lines, and keeps long lines apart that differ in one lone surrogate", () => {
+    const long = (end: string) => "y".repeat(MAX_LINE_KEY_CHARS) + end;
+    const tail = (end: string) => `${long("1")}\n${long("2")}\n${long(end)}`;
+    const out = runChecked([
+      { role: "user", content: tail("\ud83d") },
+      { role: "user", content: `h\n${tail("\ud83d")}` },
+      { role: "user", content: `h\n${tail("\ude00")}` },
+      CLOSE_TURN,
+    ]);
+    assert.equal(out[1].content, `h\n${markerFor(tail("\ud83d"))}`);
+    assert.equal(out[2].content, `h\n${tail("\ude00")}`);
   });
 });
