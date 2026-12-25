@@ -738,7 +738,12 @@ async function applyContinuityFilters(
   // Automatic cap fallback is intentionally restricted to its safe subset.
   const compatRejectedTargets = compatibility.usedAutomaticOutputCapFallback
     ? []
-    : computeCompatRejectedTargets(preCompatTargets, orderedTargets, body);
+    : computeCompatRejectedTargets(
+        preCompatTargets,
+        orderedTargets,
+        body,
+        compatibility.requirements
+      );
   if (orderedTargets.length === 0 && preCompatTargets.length > 0) {
     const earlyResponse = buildCapabilityExhaustionResponse(deps, preCompatTargets);
     if (earlyResponse) return { earlyResponse };
