@@ -120,11 +120,20 @@ interface SuffixStart {
 }
 
 /**
- * Most lines (all texts together) that {@link indexSuffixes} numbers. It has to number every
- * line, while {@link hashSuffixes} only reads the first MAX_SUFFIX_STARTS / MAX_TOTAL_BLOCK_BYTES
- * of a text, so with very many short lines the numbering is the slower of the two.
+ * Hard cap on the lines (all texts together) that {@link indexSuffixes} numbers, whatever the
+ * estimate says: it keeps up to two Map entries per line, and a V8 Map holds at most 2^24.
+ * Above the cap {@link hashSuffixes} always runs. That can block for many seconds, as every
+ * such request did before the index existed.
  */
-const MAX_INDEXED_LINES = 500_000;
+const MAX_INDEXED_LINES = 2_500_000;
+
+/** Measured costs in ns, for {@link pickSuffixScan}. Only their ratios matter. */
+const INDEX_NS_PER_LINE = 1_000;
+const INDEX_NS_PER_LONG_LINE_CHAR = 6;
+const HASH_NS_PER_BLOCK = 2_000;
+const HASH_NS_PER_CHAR = 4;
+const HASH_NS_PER_JOINED_LINE = 30;
+const HASH_NS_PER_LINE = 100;
 
 /** Ids never exceed MAX_INDEXED_LINES, so a packed (rest, line) pair is a safe integer. */
 const SUFFIX_ID_BASE = 2 ** 26;
@@ -135,16 +144,47 @@ const SUFFIX_ID_BASE = 2 ** 26;
  */
 const MAX_LINE_KEY_CHARS = 16_383;
 
-/** Stops counting at the limit: a huge text must not be read, or split, just to be refused. */
-function hasMoreLinesThan(texts: string[], limit: number): boolean {
-  let lines = 0;
+/**
+ * Estimates both scans from line offsets alone, without splitting or hashing. The limits of
+ * {@link findSuffixBlocks} hold per text, so its cost grows with the number of texts as well:
+ * a line count by itself cannot tell which scan is faster.
+ */
+export function pickSuffixScan(texts: string[], minBlockChars: number): "index" | "hash" {
+  let totalLines = 0;
+  let indexNs = 0;
+  let hashNs = 0;
   for (const text of texts) {
-    lines++;
-    for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) {
-      if (++lines > limit) return true;
+    let lines = 0;
+    let starts = 0;
+    let blockChars = 0;
+    for (let offset = 0; offset <= text.length; lines++) {
+      if (totalLines + lines >= MAX_INDEXED_LINES) return "hash";
+      const blockLength = text.length - offset;
+      if (
+        starts === lines && // no earlier start was refused
+        starts < MAX_SUFFIX_STARTS &&
+        blockLength >= minBlockChars &&
+        blockChars < MAX_TOTAL_BLOCK_BYTES
+      ) {
+        starts++;
+        blockChars += blockLength;
+      }
+      const newline = text.indexOf("\n", offset);
+      const end = newline === -1 ? text.length : newline;
+      if (end - offset > MAX_LINE_KEY_CHARS)
+        indexNs += (end - offset) * INDEX_NS_PER_LONG_LINE_CHAR;
+      offset = end + 1;
     }
+    totalLines += lines;
+    indexNs += lines * INDEX_NS_PER_LINE;
+    const joinedLines = starts * lines - (starts * (starts - 1)) / 2;
+    hashNs +=
+      lines * HASH_NS_PER_LINE +
+      starts * HASH_NS_PER_BLOCK +
+      blockChars * HASH_NS_PER_CHAR +
+      joinedLines * HASH_NS_PER_JOINED_LINE;
   }
-  return lines > limit;
+  return indexNs <= hashNs ? "index" : "hash";
 }
 
 /** Map key of a long line. UTF-16 bytes: UTF-8 encodes every lone surrogate the same way. */
@@ -331,7 +371,8 @@ function dedupMessageTexts(
   // Multi-message case: apply cross-turn dedup.
   // Pass 1: number every suffix block and record the first message that owns each one.
   const texts = msgTexts.map(({ text }) => text);
-  const listSuffixes = hasMoreLinesThan(texts, MAX_INDEXED_LINES) ? hashSuffixes : indexSuffixes;
+  const listSuffixes =
+    pickSuffixScan(texts, minBlockChars) === "index" ? indexSuffixes : hashSuffixes;
   const suffixes = listSuffixes(texts, minBlockChars);
   const firstOwner = new Map<SuffixStart["id"], { slot: number; offset: number }>();
   suffixes.forEach((starts, slot) => {
