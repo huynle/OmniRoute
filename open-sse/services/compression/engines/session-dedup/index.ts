@@ -7,9 +7,9 @@
  * Algorithm (two-pass, suffix-block content-addressed):
  *   Pass 1 — scan all non-system messages. For each message, enumerate suffix
  *             line blocks (lines[start..end-of-message]) that meet minBlockChars
- *             and minBlockLines. Hash each block. Record the first message that
- *             owns each hash.
- *   Pass 2 — for each non-system message (index i), find blocks whose hash was
+ *             and minBlockLines. Number each block, equal text getting equal ids.
+ *             Record the first message that owns each id.
+ *   Pass 2 — for each non-system message (index i), find blocks whose id was
  *             first seen in a STRICTLY EARLIER message (index j < i). Replace the
  *             LONGEST such block's text with `[dedup:ref sha=<8hex>]`.
  *             First occurrence is always kept intact.
@@ -108,6 +108,152 @@ function findSuffixBlocks(
     }
   }
   return results;
+}
+
+// ─── suffix index (cross-message dedup) ──────────────────────────────────────
+
+interface SuffixStart {
+  /** Equal suffix text always has an equal id, across every text of one call. */
+  id: number | string;
+  /** Character offset of the suffix in its text. */
+  offset: number;
+}
+
+/**
+ * Hard cap on the lines (all texts together) that {@link indexSuffixes} numbers, whatever the
+ * estimate says: it keeps up to two Map entries per line, and a V8 Map holds at most 2^24.
+ * Above the cap {@link hashSuffixes} always runs. That can block for many seconds, as every
+ * such request did before the index existed.
+ */
+const MAX_INDEXED_LINES = 2_500_000;
+
+/** Measured costs in ns, for {@link pickSuffixScan}. Only their ratios matter. */
+const INDEX_NS_PER_LINE = 1_000;
+const INDEX_NS_PER_LONG_LINE_CHAR = 6;
+const HASH_NS_PER_BLOCK = 2_000;
+const HASH_NS_PER_CHAR = 4;
+const HASH_NS_PER_JOINED_LINE = 30;
+const HASH_NS_PER_LINE = 100;
+
+/** Ids never exceed MAX_INDEXED_LINES, so a packed (rest, line) pair is a safe integer. */
+const SUFFIX_ID_BASE = 2 ** 26;
+
+/**
+ * V8 hashes a longer string by its length alone, so many long lines of one length would turn
+ * every Map lookup into a comparison with all of them.
+ */
+const MAX_LINE_KEY_CHARS = 16_383;
+
+/**
+ * Estimates both scans from line offsets alone, without splitting or hashing. The limits of
+ * {@link findSuffixBlocks} hold per text, so its cost grows with the number of texts as well:
+ * a line count by itself cannot tell which scan is faster.
+ */
+export function pickSuffixScan(texts: string[], minBlockChars: number): "index" | "hash" {
+  let totalLines = 0;
+  let indexNs = 0;
+  let hashNs = 0;
+  for (const text of texts) {
+    let lines = 0;
+    let starts = 0;
+    let blockChars = 0;
+    for (let offset = 0; offset <= text.length; lines++) {
+      if (totalLines + lines >= MAX_INDEXED_LINES) return "hash";
+      const blockLength = text.length - offset;
+      if (
+        starts === lines && // no earlier start was refused
+        starts < MAX_SUFFIX_STARTS &&
+        blockLength >= minBlockChars &&
+        blockChars < MAX_TOTAL_BLOCK_BYTES
+      ) {
+        starts++;
+        blockChars += blockLength;
+      }
+      const newline = text.indexOf("\n", offset);
+      const end = newline === -1 ? text.length : newline;
+      if (end - offset > MAX_LINE_KEY_CHARS)
+        indexNs += (end - offset) * INDEX_NS_PER_LONG_LINE_CHAR;
+      offset = end + 1;
+    }
+    totalLines += lines;
+    indexNs += lines * INDEX_NS_PER_LINE;
+    const joinedLines = starts * lines - (starts * (starts - 1)) / 2;
+    hashNs +=
+      lines * HASH_NS_PER_LINE +
+      starts * HASH_NS_PER_BLOCK +
+      blockChars * HASH_NS_PER_CHAR +
+      joinedLines * HASH_NS_PER_JOINED_LINE;
+  }
+  return indexNs <= hashNs ? "index" : "hash";
+}
+
+/** Map key of a long line. UTF-16 bytes: UTF-8 encodes every lone surrogate the same way. */
+function longLineKey(line: string): string {
+  const digest = crypto.createHash("sha256").update(Buffer.from(line, "utf16le")).digest("hex");
+  return `${line.length}:${digest}`;
+}
+
+/**
+ * Number the suffix blocks of every text without building them. A suffix is its first line
+ * plus the suffix after it, so walking the lines backwards and numbering each (line, rest)
+ * pair gives equal suffixes equal ids in O(text). Joining and hashing every suffix instead
+ * is quadratic in the lines of a message and blocked the event loop for seconds.
+ *
+ * Returns, per text, the same candidates in the same order as {@link findSuffixBlocks}
+ * (longest first, same MAX_SUFFIX_STARTS / MAX_TOTAL_BLOCK_BYTES limits).
+ */
+function indexSuffixes(texts: string[], minBlockChars: number): SuffixStart[][] {
+  const lineIds = new Map<string, number>();
+  const longLineIds = new Map<string, number>();
+  const suffixIds = new Map<number, number>();
+
+  const lineIdOf = (line: string): number => {
+    const isLong = line.length > MAX_LINE_KEY_CHARS;
+    const ids = isLong ? longLineIds : lineIds;
+    const key = isLong ? longLineKey(line) : line;
+    let id = ids.get(key);
+    if (id === undefined) {
+      id = lineIds.size + longLineIds.size + 1;
+      ids.set(key, id);
+    }
+    return id;
+  };
+
+  return texts.map((text) => {
+    const lines = text.split("\n");
+    const ids = new Array<number>(lines.length);
+    let id = 0; // the empty suffix
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const pair = id * SUFFIX_ID_BASE + lineIdOf(lines[i]);
+      id = suffixIds.get(pair) ?? suffixIds.size + 1;
+      suffixIds.set(pair, id);
+      ids[i] = id;
+    }
+
+    const starts: SuffixStart[] = [];
+    const maxStarts = Math.min(lines.length - MIN_BLOCK_LINES + 1, MAX_SUFFIX_STARTS);
+    let offset = 0;
+    let totalBlockBytes = 0;
+    for (let start = 0; start < maxStarts; start++) {
+      const blockLength = text.length - offset;
+      if (blockLength < minBlockChars) break; // later suffixes are shorter still
+      starts.push({ id: ids[start], offset });
+      totalBlockBytes += blockLength;
+      if (totalBlockBytes >= MAX_TOTAL_BLOCK_BYTES) break;
+      offset += lines[start].length + 1;
+    }
+    return starts;
+  });
+}
+
+/** The same candidates as {@link indexSuffixes}, found by joining and hashing each block. */
+function hashSuffixes(texts: string[], minBlockChars: number): SuffixStart[][] {
+  return texts.map((text) =>
+    findSuffixBlocks(text.split("\n"), minBlockChars).map(({ block }) => ({
+      id: hashBlock(block),
+      offset: text.length - block.length,
+    }))
+  );
 }
 
 // ─── two-pass dedup on message texts ─────────────────────────────────────────
@@ -223,70 +369,39 @@ function dedupMessageTexts(
   }
 
   // Multi-message case: apply cross-turn dedup.
-  // Pass 1: for each message, extract suffix blocks and record first ownership.
-  // `firstSeen`: sha → { ownerMsgIdx, block }
-  const firstSeen = new Map<string, { ownerMsgIdx: number; block: string }>();
-
-  for (const { msgIdx, text } of msgTexts) {
-    const lines = text.split("\n");
-    const blocks = findSuffixBlocks(lines, minBlockChars);
-    for (const { block } of blocks) {
-      const sha = hashBlock(block);
-      if (!firstSeen.has(sha)) {
-        firstSeen.set(sha, { ownerMsgIdx: msgIdx, block });
-      }
+  // Pass 1: number every suffix block and record the first message that owns each one.
+  const texts = msgTexts.map(({ text }) => text);
+  const listSuffixes =
+    pickSuffixScan(texts, minBlockChars) === "index" ? indexSuffixes : hashSuffixes;
+  const suffixes = listSuffixes(texts, minBlockChars);
+  const firstOwner = new Map<SuffixStart["id"], { slot: number; offset: number }>();
+  suffixes.forEach((starts, slot) => {
+    for (const { id, offset } of starts) {
+      if (!firstOwner.has(id)) firstOwner.set(id, { slot, offset });
     }
-  }
+  });
 
-  // Pass 2: for each message, find blocks that were FIRST seen in an earlier message.
+  // Pass 2: for each message, find the longest block FIRST seen in an earlier message.
   // The current turn is never rewritten: a re-read tool result replaced by a marker
   // reads to the model as a lost read, and it reads the file again another way.
-  for (const { msgIdx, messageIndex, text } of msgTexts) {
-    if (messageIndex >= currentTurnStart) continue;
-    const lines = text.split("\n");
-    const blocks = findSuffixBlocks(lines, minBlockChars);
+  msgTexts.forEach(({ msgIdx, messageIndex, text }, slot) => {
+    if (messageIndex >= currentTurnStart) return;
+    // Starts are in text order, so the first match is the longest block. Comparing the text
+    // guards against a hash collision substituting a marker for the wrong block.
+    const duplicate = suffixes[slot].find(({ id, offset }) => {
+      const owner = firstOwner.get(id);
+      if (!owner || owner.slot >= slot) return false;
+      return texts[owner.slot].slice(owner.offset) === text.slice(offset);
+    });
+    if (!duplicate) return;
 
-    // Collect blocks that are duplicates (owned by an earlier message).
-    const dupBlocks: Array<{ block: string; sha: string }> = [];
-    for (const { block } of blocks) {
-      const sha = hashBlock(block);
-      const owner = firstSeen.get(sha);
-      // owner.block === block guards against a (now astronomically unlikely) hash
-      // collision substituting a marker that would reference the wrong block.
-      if (owner && owner.ownerMsgIdx < msgIdx && owner.block === block) {
-        dupBlocks.push({ block, sha });
-      }
-    }
-
-    if (dupBlocks.length === 0) continue;
-
-    // Sort longest-first to prefer replacing the longest matching block.
-    dupBlocks.sort((a, b) => b.block.length - a.block.length);
-
-    let result = text;
-    let changed = false;
-    const replaced = new Set<string>(); // avoid double-replacing overlapping blocks
-
-    for (const { block, sha } of dupBlocks) {
-      // Skip if this block is a suffix of a block already replaced (overlap guard).
-      if ([...replaced].some((r) => r.includes(block))) continue;
-
-      const idx = result.indexOf(block);
-      if (idx !== -1) {
-        const marker = `[dedup:ref sha=${sha}]`;
-        result = result.slice(0, idx) + marker + result.slice(idx + block.length);
-        changed = true;
-        replaced.add(block);
-        // Only replace once per block per message pass.
-        break;
-      }
-    }
-
-    if (changed) {
-      deduped.set(msgIdx, result);
-      dedupCount++;
-    }
-  }
+    const block = text.slice(duplicate.offset);
+    // The same lines can also occur earlier in this message; the first occurrence is replaced.
+    const idx = text.indexOf(block);
+    const marker = `[dedup:ref sha=${hashBlock(block)}]`;
+    deduped.set(msgIdx, text.slice(0, idx) + marker + text.slice(idx + block.length));
+    dedupCount++;
+  });
 
   return { deduped, dedupCount };
 }
