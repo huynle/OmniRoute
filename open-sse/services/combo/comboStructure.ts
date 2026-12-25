@@ -617,9 +617,10 @@ export function isVisionIncompatibleTarget(
 export function computeCompatRejectedTargets(
   rankedTargets: ResolvedComboTarget[],
   compatKeptTargets: ResolvedComboTarget[],
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  /** What the compat filter derived from this same body, so it is not scanned twice. */
+  requirements = deriveRequestCompatibilityRequirements(body)
 ): ResolvedComboTarget[] {
-  const requirements = deriveRequestCompatibilityRequirements(body);
   const keptSet = new Set(compatKeptTargets);
   return rankedTargets.filter(
     (target) => !keptSet.has(target) && !isVisionIncompatibleTarget(target, requirements)
@@ -795,6 +796,8 @@ function preferConfirmedVisionTargets(
 type RequestCompatibilityDetails = {
   contextRequirementsByTarget: Map<ResolvedComboTarget, RequestCompatibilityRequirements>;
   usedAutomaticOutputCapFallback: boolean;
+  /** Derived from the body by the filter; absent when there was no target to filter. */
+  requirements?: RequestCompatibilityRequirements;
 };
 
 /** Filter incompatible targets without restoring unsupported media through fail-open routing. */
@@ -839,6 +842,7 @@ function filterTargetsWithCompatibilityDetails(
   const isHardReason = (reason: string) =>
     HARD_COMPAT_REASONS.has(reason) && !(outputLimitAdvisory && reason === "output_tokens");
   const requirements = deriveRequestCompatibilityRequirements(body);
+  if (details) details.requirements = requirements;
   const needsFiltering =
     requirements.requiresTools ||
     hasMediaRequirements(requirements) ||
