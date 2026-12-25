@@ -13,7 +13,10 @@ import { describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 
-import { sessionDedupEngine } from "../../../open-sse/services/compression/engines/session-dedup/index.ts";
+import {
+  pickSuffixScan,
+  sessionDedupEngine,
+} from "../../../open-sse/services/compression/engines/session-dedup/index.ts";
 
 type Part = { type: string; text?: string; content?: string | Part[]; [key: string]: unknown };
 type Msg = { role: string; content: string | Part[] | null };
@@ -22,7 +25,7 @@ type Msg = { role: string; content: string | Part[] | null };
 const MIN_BLOCK_LINES = 3;
 const MAX_SUFFIX_STARTS = 2000;
 const MAX_TOTAL_BLOCK_BYTES = 8 * 1024 * 1024;
-const MAX_INDEXED_LINES = 500_000;
+const MAX_INDEXED_LINES = 2_500_000;
 const MAX_LINE_KEY_CHARS = 16_383;
 
 const MARKER = /\[dedup:ref sha=[0-9a-f]{24}\]/;
@@ -433,35 +436,46 @@ describe("session-dedup linear pass: work done", () => {
 // ─── very many lines, very long lines ─────────────────────────────────────────
 
 describe("session-dedup linear pass: line count and line length", () => {
-  /** A duplicate block plus empty lines, `totalLines` in all texts together. */
-  const withLines = (totalLines: number): Msg[] => {
-    const filler = totalLines - 2 * BLOCK.split("\n").length - 1;
-    return [
-      { role: "user", content: BLOCK },
-      { role: "user", content: `h\n${BLOCK}` },
-      { role: "user", content: "\n".repeat(filler - 1) },
-      CLOSE_TURN,
-    ];
-  };
+  const short = (lines: number) =>
+    Array.from({ length: lines }, (_, i) => i.toString(36)).join("\n");
+  /** One text with so many lines that numbering them costs more than its bounded scan. */
+  const MANY_LINES = "\n".repeat(2_000_000);
 
-  it("numbers lines up to MAX_INDEXED_LINES and falls back to the bounded scan above it", () => {
+  it("picks the scan by estimated cost, which depends on the texts and not only on the lines", () => {
+    const text = short(2_001);
+    // The same number of lines: in one text the bounded scan stops early, in 1,000 it does not.
+    assert.equal(pickSuffixScan(Array(1_000).fill(text), 80), "index");
+    assert.equal(pickSuffixScan([short(2_001_000)], 80), "hash");
+    assert.equal(pickSuffixScan([BLOCK, BLOCK], 80), "index");
+  });
+
+  it("never numbers more than MAX_INDEXED_LINES, whatever the estimate says", () => {
+    const text = short(2_000);
+    const texts = Array(MAX_INDEXED_LINES / 2_000).fill(text);
+    assert.equal(pickSuffixScan(texts, 80), "index");
+    assert.equal(pickSuffixScan([...texts, "x"], 80), "hash");
+  });
+
+  it("uses the scan it picked", () => {
     // Numbering hashes only the replaced block; the bounded scan hashes every candidate.
-    for (const [lines, numbered] of [
-      [MAX_INDEXED_LINES, true],
-      [MAX_INDEXED_LINES + 1, false],
+    for (const [filler, numbered] of [
+      [short(1_000), true],
+      [MANY_LINES, false],
     ] as const) {
-      const messages = withLines(lines);
-      const texts = messages.flatMap(({ content }) => (typeof content === "string" ? content : []));
-      assert.equal(texts.join("\n").split("\n").length, lines);
+      const messages: Msg[] = [
+        { role: "user", content: BLOCK },
+        { role: "user", content: `h\n${BLOCK}` },
+        { role: "user", content: filler },
+        CLOSE_TURN,
+      ];
       const { calls } = measureHashing(() => void run(messages));
-      assert.equal(calls === 1, numbered, `${lines} lines: ${calls} hash calls`);
-      const out = runChecked(messages);
-      assert.equal(out[1].content, `h\n${markerFor(BLOCK)}`);
+      assert.equal(calls === 1, numbered, `${calls} hash calls`);
+      assert.equal(runChecked(messages)[1].content, `h\n${markerFor(BLOCK)}`);
     }
   });
 
-  it("matches the reference above the limit on repeats, surrogates and the current turn", () => {
-    const [, , filler] = withLines(MAX_INDEXED_LINES + 1);
+  it("matches the reference in the bounded scan on repeats, surrogates and the current turn", () => {
+    const filler: Msg = { role: "user", content: MANY_LINES };
     const lone = (unit: string) => `${"p".repeat(90)}\nq\n${unit}`;
     const out = runChecked([
       filler,
