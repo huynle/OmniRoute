@@ -11,6 +11,24 @@ function asJsonRecord(value: unknown): JsonRecord | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : null;
 }
 
+/** Read once at start: `0`, `false` or `off` counts the messages even when nothing reads it. */
+const SKIP_UNREAD_ESTIMATE = !["0", "false", "off"].includes(
+  process.env.OMNIROUTE_SKIP_UNREAD_ESTIMATE ?? ""
+);
+
+/**
+ * Message estimate for the compression and compaction passes. With compression off (the master
+ * switch, which no header, key or combo overrides) only the analytics row of an excluded model
+ * reads it, so the scan of the whole conversation is skipped and null is returned.
+ */
+export function estimateMessagesForCompression(
+  messages: unknown,
+  { enabled, excluded }: { enabled: boolean; excluded: boolean }
+): number | null {
+  if (SKIP_UNREAD_ESTIMATE && !enabled && !excluded) return null;
+  return estimateTokens(messages);
+}
+
 export type FinalInputTokenBreakdown = {
   messages: number;
   tools: number;

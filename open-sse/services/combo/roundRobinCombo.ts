@@ -297,7 +297,12 @@ export async function handleRoundRobinCombo({
   let filteredTargets = compatibility.targets;
   const compatRejectedTargets = compatibility.usedAutomaticOutputCapFallback
     ? []
-    : computeCompatRejectedTargets(evalRankedTargets, filteredTargets, body);
+    : computeCompatRejectedTargets(
+        evalRankedTargets,
+        filteredTargets,
+        body,
+        compatibility.requirements
+      );
   let modelCount = filteredTargets.length;
   if (modelCount === 0) {
     const exhaustion = describeCapabilityFilterExhaustion(
