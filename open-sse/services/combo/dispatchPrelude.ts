@@ -790,6 +790,19 @@ export async function tryFusionDispatch(args: {
 }): Promise<Response | null> {
   const { cfg, combo, config, strategy, log } = args;
   const configuredJudge = typeof cfg.judgeModel === "string" ? cfg.judgeModel : undefined;
+  const fusionTuning =
+    cfg.fusionTuning && typeof cfg.fusionTuning === "object"
+      ? (cfg.fusionTuning as FusionTuning)
+      : undefined;
+  const isFusion = getStrategyTraits(strategy).dispatchPrelude === "fusion";
+  if (!isFusion && (configuredJudge || fusionTuning)) {
+    log.warn(
+      "COMBO",
+      `Combo "${combo.name}" sets config.judgeModel/fusionTuning but strategy is "${strategy}" — these fields are only consumed by the fusion strategy and will be ignored (#6455)`
+    );
+  }
+  if (!isFusion) return null;
+
   const judgeFusionRequirements = deriveRequestCompatibilityRequirements(args.body);
   // #3378: the judge stays in the original conversation (full history, including
   // any image_url blocks) — a judge whose vision support cannot be confirmed is
@@ -820,18 +833,6 @@ export async function tryFusionDispatch(args: {
     isComboModelVisible(configuredJudge, null, args.hiddenModelsByProvider)
       ? configuredJudge
       : undefined;
-  const fusionTuning =
-    cfg.fusionTuning && typeof cfg.fusionTuning === "object"
-      ? (cfg.fusionTuning as FusionTuning)
-      : undefined;
-  const isFusion = getStrategyTraits(strategy).dispatchPrelude === "fusion";
-  if (!isFusion && (configuredJudge || fusionTuning)) {
-    log.warn(
-      "COMBO",
-      `Combo "${combo.name}" sets config.judgeModel/fusionTuning but strategy is "${strategy}" — these fields are only consumed by the fusion strategy and will be ignored (#6455)`
-    );
-  }
-  if (!isFusion) return null;
 
   let allResolvedFusionTargets = resolveComboTargets(
     combo,
