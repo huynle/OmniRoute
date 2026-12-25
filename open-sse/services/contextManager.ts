@@ -101,8 +101,53 @@ function cjkExtraChars(value: string): number {
   return count * CJK_EXTRA_CHARS;
 }
 
+/** Read once at start: `0`, `false` or `off` brings back the two separate scans. */
+const ONE_PASS_ESTIMATE = !["0", "false", "off"].includes(
+  process.env.OMNIROUTE_ONE_PASS_ESTIMATE ?? ""
+);
+
+/**
+ * `encodedStringLength(value) + cjkExtraChars(value)` in one loop over the UTF-16 units. The
+ * two scans iterate by code point and by regular expression, which made them the largest part
+ * of the time a big request blocks the event loop.
+ */
+export function estimateStringCharsOnePass(value: string): number {
+  let chars = value.length + 2; // quotes
+  for (let i = 0; i < value.length; i++) {
+    const unit = value.charCodeAt(i);
+    if (unit < 0x80) {
+      if (unit < 0x20) {
+        // \b \t \n \f \r take one more char, other controls serialize as \u00XX
+        const short = (unit >= 0x08 && unit <= 0x0a) || unit === 0x0c || unit === 0x0d;
+        chars += short ? 1 : 5;
+      } else if (unit === 0x22 || unit === 0x5c) {
+        chars += 1;
+      }
+    } else if (unit >= 0x3000) {
+      if (
+        unit <= 0x9fff ||
+        (unit >= 0xac00 && unit <= 0xd7af) ||
+        (unit >= 0xf900 && unit <= 0xfaff)
+      ) {
+        chars += CJK_EXTRA_CHARS;
+      } else if (unit >= 0xd800 && unit <= 0xdfff) {
+        const next = unit <= 0xdbff ? value.charCodeAt(i + 1) : NaN;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          const point = (unit - 0xd800) * 0x400 + (next - 0xdc00) + 0x10000;
+          if (point >= 0x20000 && point <= 0x2fa1f) chars += CJK_EXTRA_CHARS;
+          i++;
+        } else {
+          chars += 5; // a lone surrogate serializes as \uXXXX
+        }
+      }
+    }
+  }
+  return chars;
+}
+
 /** Serialized length of a JSON string plus the CJK weight, in estimate chars. */
 function estimateStringChars(value: string): number {
+  if (ONE_PASS_ESTIMATE) return estimateStringCharsOnePass(value);
   return encodedStringLength(value) + cjkExtraChars(value);
 }
 
