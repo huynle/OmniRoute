@@ -280,6 +280,14 @@ function handle(message) {
     return send({ id: message.id, error: { code: -32000, message: "Authentication required" } });
   }
   if (message.method === "session/new") {
+    const failNextNew = path.join(appDataDir, "fail-next-session-new");
+    if (fs.existsSync(failNextNew)) {
+      fs.unlinkSync(failNextNew);
+      return send({
+        id: message.id,
+        error: { code: -32000, message: "transient session/new failure" },
+      });
+    }
     if (scenario === "rpc-error") {
       return send({
         id: message.id,

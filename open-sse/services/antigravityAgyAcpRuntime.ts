@@ -236,6 +236,12 @@ export class AgyAcpConnectionRuntime {
         const release = this.supervisor.acquire();
         try {
           return await this.startTurn(input, side, plan, validated, false, ignored);
+        } catch (error) {
+          if (side.turn === null) {
+            this.markIdle(input.scope);
+            side.turn = turn;
+          }
+          throw error;
         } finally {
           release();
         }

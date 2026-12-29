@@ -1088,3 +1088,86 @@ test("preserves 409 agy_acp_continuation_lost when agy crashes while waiting for
   assert.equal(response.status, 409);
   assert.equal(((await json(response)).error as JsonRecord).code, "agy_acp_continuation_lost");
 });
+
+test("restores failed turn state when recovery startTurn transiently fails so a subsequent retry still recovers", async () => {
+  const { profileDir, runtime } = fixture(undefined, "tool-continuation-denied-once");
+  fs.writeFileSync(
+    path.join(profileDir, "tool-plan.json"),
+    JSON.stringify({
+      calls: [{ name: "get_weather", arguments: { city: "Austin" } }],
+    })
+  );
+  const tools = [weatherTool];
+  const leg1Messages: JsonRecord[] = [{ role: "user", content: "use tools please" }];
+  const first = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { tools, messages: leg1Messages },
+  });
+  assert.equal(first.status, 200);
+  const toolCalls = (((await json(first)).choices as JsonRecord[])[0].message as JsonRecord)
+    .tool_calls as Array<{
+    id: string;
+    type: string;
+    function: { name: string; arguments: string };
+  }>;
+  const leg2Messages: JsonRecord[] = [
+    ...leg1Messages,
+    { role: "assistant", content: "Let me check. ", tool_calls: toolCalls },
+    { role: "tool", tool_call_id: toolCalls[0].id, content: "sunny and 72F" },
+  ];
+
+  // Attempt 1: continuation fails with agy_acp_empty_turn after denied run_command.
+  const failedContinuation = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { tools, messages: leg2Messages },
+  });
+  assert.equal(failedContinuation.status, 424);
+  assert.equal(((await json(failedContinuation)).error as JsonRecord).code, "agy_acp_empty_turn");
+
+  // Attempt 2: recovery startTurn transiently fails on session/new before a new side.turn is assigned.
+  fs.writeFileSync(path.join(profileDir, "fail-next-session-new"), "1");
+  const transientRecoveryFailure = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { tools, messages: leg2Messages },
+  });
+  assert.equal(transientRecoveryFailure.status, 424);
+  assert.equal(
+    ((await json(transientRecoveryFailure)).error as JsonRecord).code,
+    "agy_acp_rpc_error"
+  );
+
+  // Attempt 3: must still recover cleanly instead of returning 409 agy_acp_continuation_lost.
+  const recovered = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { tools, messages: leg2Messages },
+  });
+  assert.equal(recovered.status, 200, JSON.stringify(await recovered.clone().json()));
+  const recoveryPrompt = (prompts(profileDir).at(-1)?.params as JsonRecord).prompt as JsonRecord[];
+  const recoveryText = recoveryPrompt.map((b) => String(b.text)).join("\n");
+  assert.match(recoveryText, /sunny and 72F/);
+  assert.match(recoveryText, /Continue from these tool results/i);
+
+  // Subsequent user turn reuses the recovered session cleanly.
+  const followUp = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: {
+      tools,
+      messages: [
+        ...leg2Messages,
+        { role: "assistant", content: "hello" },
+        { role: "user", content: "follow-up" },
+      ],
+    },
+  });
+  assert.equal(followUp.status, 200);
+});
