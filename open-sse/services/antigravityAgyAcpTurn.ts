@@ -182,6 +182,10 @@ export class AgyAcpTurn {
     return this.phase;
   }
 
+  get failureCode(): string | null {
+    return this.failure?.code ?? null;
+  }
+
   /** The broker catalog this turn expects the session to expose (empty when no tools). */
   get exposedTools(): AgyAcpBrokerTool[] {
     return agyAcpBrokerCatalog(this.batchTool);

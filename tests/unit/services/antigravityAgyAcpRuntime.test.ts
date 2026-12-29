@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { createFakeAgyAcp, readFakeAgyLog } from "../../helpers/fakeAgyAcp.ts";
 
-const { AgyAcpConnectionRuntime } =
+const { AgyAcpConnectionRuntime, renderAgyAcpClientInstructions } =
   await import("../../../open-sse/services/antigravityAgyAcpRuntime.ts");
 
 type Runtime = InstanceType<typeof AgyAcpConnectionRuntime>;
@@ -879,4 +879,212 @@ test("never restarts agy under a running turn; past the hard cap new work is a l
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   assert.equal(runtime.supervisor.isRunning, false, "agy stops once the last turn ended");
+});
+
+test("renderAgyAcpClientInstructions preserves client instructions and adds built-in tool guardrails", () => {
+  const system = "Follow exact policy.";
+  const rendered = renderAgyAcpClientInstructions(system);
+  assert.ok(rendered.includes(system), "client instructions remain word for word");
+  assert.match(rendered, /run_command/);
+  assert.match(rendered, /write_file/);
+  assert.match(rendered, /edit_file/);
+  assert.match(rendered, /search_web/);
+  assert.match(rendered, /<appDataDir>\/mcp\/*/);
+  assert.match(rendered, /\.system_generated\/steps\//);
+  assert.match(rendered, /read_file/);
+});
+
+test("tool-enabled requests with no system prompt still receive the built-in tool guardrail", async () => {
+  const { profileDir, runtime } = fixture();
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: {
+      tools: [weatherTool],
+      messages: [{ role: "user", content: "hi" }],
+    },
+  });
+  assert.equal(response.status, 200);
+  const opening = prompts(profileDir).at(-1)?.params as JsonRecord;
+  const blocks = opening.prompt as JsonRecord[];
+  assert.equal(blocks.length, 2);
+  assert.match(String(blocks[0].text), /run_command/);
+  assert.match(String(blocks[0].text), /read_file/);
+  assert.match(String(blocks[0].text), /<appDataDir>\/mcp\/*/);
+  assert.deepEqual(blocks[1], { type: "text", text: "hi" });
+});
+
+test("recovers on a fresh session when retrying tool_results after a denied-tool empty continuation turn", async () => {
+  const { profileDir, runtime } = fixture(undefined, "tool-continuation-denied-once");
+  fs.writeFileSync(
+    path.join(profileDir, "tool-plan.json"),
+    JSON.stringify({
+      calls: [{ name: "get_weather", arguments: { city: "Austin" } }],
+    })
+  );
+  const system = "Be helpful.";
+  const tools = [weatherTool];
+  const leg1Messages: JsonRecord[] = [
+    { role: "system", content: system },
+    { role: "user", content: "use tools please" },
+  ];
+
+  const first = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { tools, messages: leg1Messages },
+  });
+  assert.equal(first.status, 200);
+  const firstJson = await json(first);
+  const toolCalls = ((firstJson.choices as JsonRecord[])[0].message as JsonRecord)
+    .tool_calls as Array<{
+    id: string;
+    type: string;
+    function: { name: string; arguments: string };
+  }>;
+  assert.equal(toolCalls.length, 1);
+
+  const leg2Messages: JsonRecord[] = [
+    ...leg1Messages,
+    { role: "assistant", content: "Let me check. ", tool_calls: toolCalls },
+    { role: "tool", tool_call_id: toolCalls[0].id, content: "sunny and 72F" },
+  ];
+
+  // First continuation attempt: agy tries denied run_command -> agy_acp_empty_turn (424).
+  const failedContinuation = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { tools, messages: leg2Messages },
+  });
+  assert.equal(failedContinuation.status, 424);
+  assert.equal(((await json(failedContinuation)).error as JsonRecord).code, "agy_acp_empty_turn");
+
+  // Retry of the exact same tool_results request: must recover on a fresh session instead of re-throwing!
+  const recovered = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { tools, messages: leg2Messages },
+  });
+  assert.equal(recovered.status, 200, JSON.stringify(await recovered.clone().json()));
+  assert.equal(sessionsCreated(profileDir), 2, "recovery opens a fresh ACP session");
+
+  const recoveryPrompt = (prompts(profileDir).at(-1)?.params as JsonRecord).prompt as JsonRecord[];
+  const recoveryText = recoveryPrompt.map((b) => String(b.text)).join("\n");
+  assert.ok(recoveryText.includes(system), "fresh session receives client instructions");
+  assert.match(recoveryText, /run_command/, "fresh session receives built-in tool guardrail");
+  assert.match(recoveryText, /get_weather/, "fresh session receives prior tool call");
+  assert.match(recoveryText, /sunny and 72F/, "fresh session receives the tool result");
+  assert.match(recoveryText, /Continue from these tool results/i);
+
+  // Subsequent user turn reuses the recovered session seamlessly.
+  const followUp = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: {
+      tools,
+      messages: [
+        ...leg2Messages,
+        { role: "assistant", content: "hello" },
+        { role: "user", content: "thanks!" },
+      ],
+    },
+  });
+  assert.equal(followUp.status, 200);
+  assert.equal(sessionsCreated(profileDir), 2, "follow-up reuses the recovered session");
+});
+
+test("recovers on a fresh session when retrying tool_results after a post-delivery rpc error", async () => {
+  const { profileDir, runtime } = fixture(undefined, "tool-continuation-rpc-error-once");
+  fs.writeFileSync(
+    path.join(profileDir, "tool-plan.json"),
+    JSON.stringify({
+      calls: [{ name: "get_weather", arguments: { city: "Austin" } }],
+    })
+  );
+  const tools = [weatherTool];
+  const leg1Messages: JsonRecord[] = [{ role: "user", content: "use tools please" }];
+  const first = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { tools, messages: leg1Messages },
+  });
+  assert.equal(first.status, 200);
+  const toolCalls = (((await json(first)).choices as JsonRecord[])[0].message as JsonRecord)
+    .tool_calls as Array<{
+    id: string;
+    type: string;
+    function: { name: string; arguments: string };
+  }>;
+  const leg2Messages: JsonRecord[] = [
+    ...leg1Messages,
+    { role: "assistant", content: "Let me check. ", tool_calls: toolCalls },
+    { role: "tool", tool_call_id: toolCalls[0].id, content: "cloudy" },
+  ];
+
+  const failed = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { tools, messages: leg2Messages },
+  });
+  assert.equal(failed.status, 424);
+  assert.equal(((await json(failed)).error as JsonRecord).code, "agy_acp_rpc_error");
+
+  const recovered = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { tools, messages: leg2Messages },
+  });
+  assert.equal(recovered.status, 200, JSON.stringify(await recovered.clone().json()));
+  assert.equal(sessionsCreated(profileDir), 2);
+});
+
+test("preserves 409 agy_acp_continuation_lost when agy crashes while waiting for tool results", async () => {
+  const { profileDir, runtime } = fixture(undefined, "tool-crash-while-awaiting");
+  fs.writeFileSync(
+    path.join(profileDir, "tool-plan.json"),
+    JSON.stringify({
+      calls: [{ name: "get_weather", arguments: { city: "Austin" } }],
+    })
+  );
+  const tools = [weatherTool];
+  const leg1Messages: JsonRecord[] = [{ role: "user", content: "use tools please" }];
+  const first = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: { tools, messages: leg1Messages },
+  });
+  assert.equal(first.status, 200);
+  const toolCalls = (((await json(first)).choices as JsonRecord[])[0].message as JsonRecord)
+    .tool_calls as Array<{
+    id: string;
+    type: string;
+    function: { name: string; arguments: string };
+  }>;
+  // Wait for the fake agy child to crash while paused in awaiting_tools.
+  await new Promise((resolve) => setTimeout(resolve, 250));
+
+  const response = await runtime.chat({
+    scope,
+    model,
+    stream: false,
+    body: {
+      tools,
+      messages: [
+        ...leg1Messages,
+        { role: "assistant", content: "Let me check. ", tool_calls: toolCalls },
+        { role: "tool", tool_call_id: toolCalls[0].id, content: "sunny" },
+      ],
+    },
+  });
+  assert.equal(response.status, 409);
+  assert.equal(((await json(response)).error as JsonRecord).code, "agy_acp_continuation_lost");
 });

@@ -448,8 +448,12 @@ export function renderAgyAcpTranscript(history: JsonRecord[]): string {
     } else if (message.role === "assistant") {
       const lines = [transcriptText(message.content)];
       for (const call of Array.isArray(message.tool_calls) ? message.tool_calls : []) {
-        const fn = asRecord(asRecord(call)?.function);
-        if (fn) lines.push(`[called tool ${String(fn.name)}(${String(fn.arguments ?? "")})]`);
+        const record = asRecord(call);
+        const fn = asRecord(record?.function);
+        if (fn) {
+          const id = typeof record?.id === "string" && record.id ? ` [id=${record.id}]` : "";
+          lines.push(`[called tool ${String(fn.name)}(${String(fn.arguments ?? "")})${id}]`);
+        }
       }
       parts.push(`Assistant:\n${lines.filter(Boolean).join("\n")}`);
     } else if (message.role === "tool") {
@@ -459,4 +463,26 @@ export function renderAgyAcpTranscript(history: JsonRecord[]): string {
     }
   }
   return parts.join("\n\n");
+}
+
+/**
+ * Render a full conversation ending in client tool results so a fresh ACP session recovering from
+ * a failed continuation turn sees the executed tool calls and their outputs cleanly.
+ */
+export function renderAgyAcpToolContinuationTranscript(messages: unknown): string {
+  const conversation = Array.isArray(messages)
+    ? messages
+        .map(asRecord)
+        .filter(
+          (message): message is JsonRecord =>
+            !!message && message.role !== "system" && message.role !== "developer"
+        )
+    : [];
+  return (
+    "Earlier conversation with this user, including tool calls that have already run and their " +
+    "results:\n\n" +
+    renderAgyAcpTranscript(conversation) +
+    "\n\nContinue from these tool results and respond to the user. Do not re-run the tool calls " +
+    "whose results are already shown above unless you need new information."
+  );
 }

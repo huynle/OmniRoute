@@ -122,6 +122,15 @@ function readNamedToolChoice(toolChoice: unknown): string | null {
   return choice?.type === "function" && typeof fn?.name === "string" ? fn.name : null;
 }
 
+export const AGY_ACP_BUILTIN_TOOL_GUARDRAIL =
+  "Tool execution rules: Never call built-in `run_command`, `write_file`, `edit_file`, or " +
+  "`search_web`, and never inspect `<appDataDir>/mcp/*` schema files — every client tool schema " +
+  "is already declared in `submit_tool_batch`, and built-in shell/write/search tools are denied " +
+  "and abort the turn. If a `submit_tool_batch` response is truncated to a " +
+  "`.system_generated/steps/<n>/output.txt` file, read it ONLY with built-in `read_file` " +
+  "(`StartLine`/`EndLine`/`ByteOffset`) or re-fetch smaller slices via `submit_tool_batch` — " +
+  "never use `run_command` (`python3`, `cat`, `jq`, etc.).";
+
 function describeBatch(tools: NormalizedTool[]): string {
   const catalog = tools
     .map((tool) => `- ${tool.name}${tool.description ? `: ${tool.description}` : ""}`)
@@ -131,7 +140,8 @@ function describeBatch(tools: NormalizedTool[]): string {
     `${catalog}\n` +
     "To use any of them, call this tool with `calls`: one entry per call, each with the " +
     "tool `name` and its `arguments`. Put every independent call needed for this step in one " +
-    "batch so they run together; you receive all results at once."
+    "batch so they run together; you receive all results at once.\n" +
+    AGY_ACP_BUILTIN_TOOL_GUARDRAIL
   );
 }
 

@@ -698,3 +698,15 @@ test("a turn waiting on client tools ignores retry signals", async () => {
   retry("17366", 2);
   assert.equal(turn.state, "failed");
 });
+
+test("exposes failureCode once a turn fails and null while healthy", async () => {
+  const { turn } = harness(async ({ options }) => {
+    await options.onPermission?.({ title: "run_command", kind: "other", rawInput: { cmd: "ls" } });
+    return { stopReason: "end_turn", usage: null };
+  });
+  assert.equal(turn.failureCode, null);
+  turn.start();
+  await collect(turn);
+  assert.equal(turn.state, "failed");
+  assert.equal(turn.failureCode, "agy_acp_empty_turn");
+});

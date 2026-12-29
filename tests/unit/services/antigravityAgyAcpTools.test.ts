@@ -330,3 +330,16 @@ test("describes the batch tool in terms of the client's own tool names", () => {
   assert.match(batch?.description ?? "", /get_calendar/);
   assert.match(batch?.description ?? "", /Get weather for a city\./);
 });
+
+test("batch tool description forbids agy built-in shell/write/search tools and mcp schema inspection", () => {
+  const batch = buildAgyAcpBatchTool(tools, { parallelToolCalls: true, toolChoice: "auto" });
+  const desc = batch?.description ?? "";
+  assert.match(desc, /run_command/);
+  assert.match(desc, /write_file/);
+  assert.match(desc, /edit_file/);
+  assert.match(desc, /search_web/);
+  assert.match(desc, /<appDataDir>\/mcp\/*/);
+  assert.match(desc, /\.system_generated\/steps\//);
+  assert.match(desc, /read_file/);
+  assert.match(desc, /ByteOffset/);
+});

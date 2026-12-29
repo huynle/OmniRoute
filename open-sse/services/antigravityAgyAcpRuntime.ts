@@ -6,6 +6,7 @@ import { AgyAcpToolBroker, type AgyAcpBrokerBinding } from "./antigravityAgyAcpB
 import {
   buildAgyAcpPromptContent,
   planAgyAcpTurn,
+  renderAgyAcpToolContinuationTranscript,
   renderAgyAcpTranscript,
   resolveAgyAcpModel,
   validateAgyAcpChatRequest,
@@ -26,7 +27,11 @@ import {
   AgyAcpSupervisor,
   type AgyAcpSupervisorOptions,
 } from "./antigravityAgyAcpSupervisor.ts";
-import { agyAcpBrokerCatalog, buildAgyAcpBatchTool } from "./antigravityAgyAcpTools.ts";
+import {
+  AGY_ACP_BUILTIN_TOOL_GUARDRAIL,
+  agyAcpBrokerCatalog,
+  buildAgyAcpBatchTool,
+} from "./antigravityAgyAcpTools.ts";
 import { AgyAcpTurn, type AgyAcpTurnEvent } from "./antigravityAgyAcpTurn.ts";
 
 type JsonRecord = Record<string, unknown>;
@@ -76,6 +81,34 @@ const LISTING_REPORT_WAIT_MS = 1_000;
 const CANCEL_REPORT_GRACE_MS = 100;
 const TOOLS_ATTEMPTS = 3;
 const TOOLS_RETRY_BACKOFF_MS = 500;
+/**
+ * Post-delivery bridge failures on a tool-result continuation leg that can recover cleanly on a
+ * fresh session seeded with the full transcript (including the delivered tool results). Pre-delivery
+ * losses (process restart / pending-batch loss, tool timeout) remain excluded so 409 semantics hold.
+ */
+const RECOVERABLE_TOOL_CONTINUATION_FAILURES = new Set([
+  "agy_acp_empty_turn",
+  "agy_acp_turn_failed",
+  "agy_acp_rpc_error",
+  "agy_acp_process_exited",
+  "agy_acp_timeout",
+  "agy_acp_quota_exhausted",
+  "agy_acp_invalid_tool_batch",
+  "agy_acp_cancelled",
+]);
+
+function canRecoverFailedToolContinuation(
+  turn: AgyAcpTurn,
+  side: ConversationSide,
+  inputFingerprint: string
+): boolean {
+  return (
+    turn.state === "failed" &&
+    side.inputFingerprint === inputFingerprint &&
+    turn.failureCode !== null &&
+    RECOVERABLE_TOOL_CONTINUATION_FAILURES.has(turn.failureCode)
+  );
+}
 
 /**
  * Local agy runtime failures (missing binary, crash, timeout, login) are
@@ -112,7 +145,8 @@ export function renderAgyAcpClientInstructions(instructions: string): string {
     "System instructions from the application the user is working in. Follow them as your " +
     "system instructions for this whole conversation:\n\n<system_instructions>\n" +
     instructions +
-    "\n</system_instructions>"
+    "\n</system_instructions>\n\n" +
+    AGY_ACP_BUILTIN_TOOL_GUARDRAIL
   );
 }
 
@@ -189,6 +223,23 @@ export class AgyAcpConnectionRuntime {
 
     if (plan.kind === "tool_results") {
       const turn = side.turn;
+      // A continuation leg that already received these exact tool results and then failed with a
+      // retryable bridge error (e.g. agy_acp_empty_turn after a denied built-in tool) cannot be
+      // resumed on the dead turn. Recover cleanly on a fresh session seeded with the full
+      // conversation transcript including those tool results, instead of re-throwing forever.
+      if (turn && canRecoverFailedToolContinuation(turn, side, plan.inputFingerprint)) {
+        log.warn("recovering failed agy tool continuation on a fresh session", {
+          previousFailure: turn.failureCode,
+        });
+        this.markIdle(input.scope);
+        side.turn = null;
+        const release = this.supervisor.acquire();
+        try {
+          return await this.startTurn(input, side, plan, validated, false, ignored);
+        } finally {
+          release();
+        }
+      }
       // OmniRoute restarted, or the paused turn already died: the external
       // effects the client performed cannot be replayed into a new turn.
       if (!turn || turn.state === "done") {
@@ -253,6 +304,7 @@ export class AgyAcpConnectionRuntime {
     const catalogKey = JSON.stringify(catalog);
     const existing = this.registry.get(input.scope);
     const reuse =
+      plan.kind === "user" &&
       !!existing &&
       previousFinished &&
       side.inputFingerprint === plan.historyFingerprint &&
@@ -281,26 +333,44 @@ export class AgyAcpConnectionRuntime {
     }
     side.modelId = modelId;
 
-    const content = buildAgyAcpPromptContent(plan.content);
     // A fresh agy session knows nothing yet: it gets the client's instructions and, when the
     // client resent earlier turns, that history. A reused or reloaded session already has both.
     const opening: AgyAcpPromptContent[] = [];
-    if (!reuse && validated.systemPromptAppend) {
-      opening.push({
-        type: "text",
-        text: renderAgyAcpClientInstructions(validated.systemPromptAppend),
-      });
+    if (!reuse) {
+      if (validated.systemPromptAppend) {
+        opening.push({
+          type: "text",
+          text: renderAgyAcpClientInstructions(validated.systemPromptAppend),
+        });
+      } else if (catalog.length > 0) {
+        opening.push({
+          type: "text",
+          text: AGY_ACP_BUILTIN_TOOL_GUARDRAIL,
+        });
+      }
     }
-    if (!reuse && plan.history.length > 0) {
-      opening.push({
-        type: "text",
-        text:
-          "Earlier conversation with this user, for context:\n\n" +
-          renderAgyAcpTranscript(plan.history) +
-          "\n\nThe user's new message follows.",
-      });
+    let prompt: AgyAcpPromptContent[];
+    if (plan.kind === "tool_results") {
+      prompt = [
+        ...opening,
+        {
+          type: "text",
+          text: renderAgyAcpToolContinuationTranscript(input.body.messages),
+        },
+      ];
+    } else {
+      const content = buildAgyAcpPromptContent(plan.content);
+      if (!reuse && plan.history.length > 0) {
+        opening.push({
+          type: "text",
+          text:
+            "Earlier conversation with this user, for context:\n\n" +
+            renderAgyAcpTranscript(plan.history) +
+            "\n\nThe user's new message follows.",
+        });
+      }
+      prompt = [...opening, ...content];
     }
-    const prompt: AgyAcpPromptContent[] = [...opening, ...content];
 
     this.registry.transition(input.scope, "idle", "model-running");
     const turn = new AgyAcpTurn({

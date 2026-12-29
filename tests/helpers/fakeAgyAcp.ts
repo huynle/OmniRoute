@@ -181,7 +181,27 @@ async function runToolPrompt(message, params) {
       textUpdate(sessionId, "permission denied");
       return send({ id: message.id, result: { stopReason: "end_turn" } });
     }
+    if (scenario === "tool-crash-while-awaiting") {
+      void mcp.request("tools/call", { name: "submit_tool_batch", arguments: plan }).catch(() => {});
+      setTimeout(() => process.exit(17), 120);
+      return;
+    }
     const called = await mcp.request("tools/call", { name: "submit_tool_batch", arguments: plan });
+    if (scenario === "tool-continuation-denied-once") {
+      const marker = path.join(appDataDir, "tool-denied-once");
+      if (!fs.existsSync(marker)) {
+        fs.writeFileSync(marker, "1");
+        await askPermission(sessionId, { CommandLine: "python3 -c 'print(1)'" });
+        return send({ id: message.id, result: { stopReason: "end_turn" } });
+      }
+    }
+    if (scenario === "tool-continuation-rpc-error-once") {
+      const marker = path.join(appDataDir, "tool-rpc-error-once");
+      if (!fs.existsSync(marker)) {
+        fs.writeFileSync(marker, "1");
+        return send({ id: message.id, error: { code: -32000, message: "continuation stream failed" } });
+      }
+    }
     const text = called.result.content[0].text;
     textUpdate(sessionId, called.result.isError ? "tool error: " + text : "tool results: " + text);
     send({
@@ -337,7 +357,12 @@ function handle(message) {
         },
       });
     }
-    if (promptText(params.prompt).includes("use tools")) {
+    const recoveredContinuation =
+      (scenario === "tool-continuation-denied-once" &&
+        fs.existsSync(path.join(appDataDir, "tool-denied-once"))) ||
+      (scenario === "tool-continuation-rpc-error-once" &&
+        fs.existsSync(path.join(appDataDir, "tool-rpc-error-once")));
+    if (promptText(params.prompt).includes("use tools") && !recoveredContinuation) {
       return void runToolPrompt(message, params);
     }
     if (scenario === "slow") {

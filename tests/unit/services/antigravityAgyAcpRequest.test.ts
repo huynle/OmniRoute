@@ -223,7 +223,7 @@ test("accepts auto and none tool choices", () => {
   assert.equal(validateAgyAcpChatRequest({ messages: [] }).toolChoice, "auto");
 });
 
-const { planAgyAcpTurn, renderAgyAcpTranscript } =
+const { planAgyAcpTurn, renderAgyAcpToolContinuationTranscript, renderAgyAcpTranscript } =
   await import("../../../open-sse/services/antigravityAgyAcpRequest.ts");
 
 test("plans a new user turn from the trailing user message", () => {
@@ -420,4 +420,37 @@ test("exposes reasoning_effort from the validated request", () => {
     "high"
   );
   assert.equal(validateAgyAcpChatRequest({ messages: [] }).reasoningEffort, null);
+});
+
+test("renderAgyAcpToolContinuationTranscript formats a conversation ending in tool results for fresh-session recovery", () => {
+  const rendered = renderAgyAcpToolContinuationTranscript([
+    { role: "system", content: "ignored system prompt" },
+    { role: "user", content: "Check Austin weather and calendar." },
+    {
+      role: "assistant",
+      content: "Let me check.",
+      tool_calls: [
+        {
+          id: "call_1",
+          type: "function",
+          function: { name: "get_weather", arguments: '{"city":"Austin"}' },
+        },
+        {
+          id: "call_2",
+          type: "function",
+          function: { name: "get_calendar", arguments: '{"date":"2026-11-28"}' },
+        },
+      ],
+    },
+    { role: "tool", tool_call_id: "call_1", content: "sunny" },
+    { role: "tool", tool_call_id: "call_2", content: "no meetings" },
+  ]);
+  assert.ok(!rendered.includes("ignored system prompt"), "system prompt is delivered separately");
+  assert.match(rendered, /User:\nCheck Austin weather and calendar\./);
+  assert.match(rendered, /get_weather\(\{"city":"Austin"\}\) \[id=call_1\]/);
+  assert.match(rendered, /get_calendar\(\{"date":"2026-11-28"\}\) \[id=call_2\]/);
+  assert.match(rendered, /Tool result \(call_1\):\nsunny/);
+  assert.match(rendered, /Tool result \(call_2\):\nno meetings/);
+  assert.match(rendered, /Continue from these tool results/i);
+  assert.match(rendered, /Do not re-run/i);
 });
