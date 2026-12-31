@@ -298,12 +298,13 @@ function handle(message) {
         },
       });
     }
-    sessionSequence += 1;
-    return void connectSessionMcp("session-" + sessionSequence, params.mcpServers || []).then(() =>
+    // Fixed now: other sessions may open while this one connects its MCP servers.
+    const sessionId = "session-" + ++sessionSequence;
+    return void connectSessionMcp(sessionId, params.mcpServers || []).then(() =>
       send({
       id: message.id,
       result: {
-        sessionId: "session-" + sessionSequence,
+        sessionId,
         models: {
           currentModelId: "gemini-4-neon-high",
           availableModels: [

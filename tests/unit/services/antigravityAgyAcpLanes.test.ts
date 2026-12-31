@@ -173,7 +173,10 @@ test("two requests at once with different tools each get their own tools", async
   ]);
   const prompted = frames(profileDir, "session/prompt").map((frame) => {
     const params = frame.params as JsonRecord;
-    return [params.sessionId, /\bone\b/.test(JSON.stringify(params.prompt)) ? "weather" : "calendar"];
+    return [
+      params.sessionId,
+      /\bone\b/.test(JSON.stringify(params.prompt)) ? "weather" : "calendar",
+    ];
   });
   assert.deepEqual(prompted.sort(), listed.sort(), "each prompt ran in the session with its tools");
 });
