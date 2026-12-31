@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import { logger } from "../utils/logger.ts";
 
@@ -56,8 +56,15 @@ type ConversationSide = {
   binding: AgyAcpBrokerBinding;
   /** Serialized session tool catalog: agy caches MCP tools per session. */
   catalogKey: string | null;
-  /** `<process generation>:<catalogKey>` whose client-tool server agy is known to have loaded. */
-  toolsLoaded: string | null;
+  /** Catalog files whose client-tool server the agy process `toolsGeneration` is known to have loaded. */
+  toolsLoaded: Set<string>;
+  toolsGeneration: number;
+  /** Tool calls handed to the client by the latest batch: its results belong to this lane. */
+  toolCallIds: string[];
+  /** Identity of the message this lane works on, to tell a duplicate from a second request. */
+  requestKey: string | null;
+  /** A session is being prepared for a request: until its turn runs, no other request may use it. */
+  preparing: boolean;
   inputFingerprint: string | null;
   systemPromptAppend: string | null;
   modelId: string | null;
@@ -66,6 +73,12 @@ type ConversationSide = {
 };
 
 const DEFAULT_MAX_CONVERSATIONS = 256;
+/**
+ * Requests of one conversation that may run at once, each in its own agy session ("lane") with its
+ * own tools: clients send the title request together with the first real one. All lanes live in the
+ * one agy process, and their sessions count towards its restart limit. More are refused as busy.
+ */
+const MAX_LANES = 4;
 /** Longest a stream waits for its first event before sending 200 headers (see respondStream). */
 const STREAM_HEADER_HOLD_MS = 15_000;
 /**
@@ -182,6 +195,57 @@ function asBridgeError(error: unknown): AgyAcpBridgeError {
   return wrapped;
 }
 
+/** The first lane is the conversation itself; NUL keeps the others apart from client-chosen ids. */
+function laneScope(scope: AgyAcpConversationScope, lane: number): AgyAcpConversationScope {
+  if (lane === 0) return scope;
+  return { ...scope, conversationId: `${scope.conversationId}\u0000${lane}` };
+}
+
+function busyError(): AgyAcpBridgeError {
+  return new AgyAcpBridgeError(
+    "Antigravity ACP conversation already has an active request",
+    "agy_acp_conversation_busy",
+    409
+  );
+}
+
+function isBusy(side: ConversationSide): boolean {
+  return side.preparing || side.turn?.state === "running";
+}
+
+/** Tool calls the client's history shows, whether or not it holds results for them. */
+function historyToolCallIds(history: JsonRecord[]): Set<string> {
+  const ids = new Set<string>();
+  for (const message of history) {
+    if (typeof message.tool_call_id === "string") ids.add(message.tool_call_id);
+    if (!Array.isArray(message.tool_calls)) continue;
+    for (const call of message.tool_calls as Array<JsonRecord | null>) {
+      if (typeof call?.id === "string") ids.add(call.id);
+    }
+  }
+  return ids;
+}
+
+/** Built on the input's existing fingerprint: hashing a long conversation again would stall the event loop. */
+function requestKey(
+  input: AgyAcpChatInput,
+  inputFingerprint: string,
+  systemPrompt: string | null | undefined
+): string {
+  const { tools, tool_choice: toolChoice } = input.body;
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        input.model,
+        inputFingerprint,
+        systemPrompt ?? null,
+        tools ?? null,
+        toolChoice ?? null,
+      ])
+    )
+    .digest("hex");
+}
+
 /** One authenticated agy profile: one supervised child, one broker, many conversations. */
 export class AgyAcpConnectionRuntime {
   readonly supervisor: AgyAcpSupervisor;
@@ -195,10 +259,10 @@ export class AgyAcpConnectionRuntime {
     this.registry = new AgyAcpConversationRegistry(this.supervisor);
   }
 
-  async chat(input: AgyAcpChatInput): Promise<Response> {
+  async chat(request: AgyAcpChatInput): Promise<Response> {
     try {
       const disclosed: string[] = [];
-      const turn = await this.prepareTurn(input, disclosed);
+      const { input, turn } = await this.prepareTurn(request, disclosed);
       const ignored = [...validateAgyAcpChatRequest(input.body).ignoredParameters, ...disclosed];
       if (ignored.length > 0) {
         log.info("agy ACP accepted unenforced parameters", { parameters: ignored });
@@ -214,13 +278,83 @@ export class AgyAcpConnectionRuntime {
   }
 
   /** `ignored` collects parameters accepted but not honoured while preparing the turn. */
-  private async prepareTurn(input: AgyAcpChatInput, ignored: string[]): Promise<AgyAcpTurn> {
-    const validated = validateAgyAcpChatRequest(input.body);
-    const plan = planAgyAcpTurn(input.body.messages);
-    const key = scopeKey(input.scope);
+  private async prepareTurn(
+    request: AgyAcpChatInput,
+    ignored: string[]
+  ): Promise<{ input: AgyAcpChatInput; turn: AgyAcpTurn }> {
+    const validated = validateAgyAcpChatRequest(request.body);
+    const plan = planAgyAcpTurn(request.body.messages);
     await this.ensureBroker();
-    const side = this.side(key);
+    // No await between picking the lane and claiming it: another request must not get it too.
+    const key = requestKey(request, plan.inputFingerprint, validated.systemPromptAppend);
+    const { scope, side } = this.pickLane(request.scope, plan, key);
+    const input = { ...request, scope };
+    side.preparing = true;
+    // Tool results belong to the message already being worked on, and may yet be refused.
+    if (plan.kind === "user") side.requestKey = key;
+    try {
+      return { input, turn: await this.prepareLane(input, side, plan, validated, ignored) };
+    } finally {
+      side.preparing = false;
+    }
+  }
 
+  /**
+   * Choose the agy session a request may use, so that none ever runs with another request's tools.
+   * Tool results go back to the turn that asked for them. A new message abandons the pending tool
+   * batch its own history contains; else it goes to the lane it continues, else abandons any
+   * pending batch, else takes a free lane.
+   */
+  private pickLane(
+    scope: AgyAcpConversationScope,
+    plan: ReturnType<typeof planAgyAcpTurn>,
+    key: string
+  ): { scope: AgyAcpConversationScope; side: ConversationSide } {
+    const lanes = Array.from({ length: MAX_LANES }, (_, lane) => laneScope(scope, lane));
+    const known = lanes.flatMap((lane) => {
+      const side = this.sides.get(scopeKey(lane));
+      return side ? [{ scope: lane, side }] : [];
+    });
+    const use = (lane: AgyAcpConversationScope) => ({
+      scope: lane,
+      side: this.side(scopeKey(lane)),
+    });
+
+    if (plan.kind === "tool_results") {
+      const ids = new Set(plan.results.map((result) => result.toolCallId));
+      const asked = known.find(({ side }) => side.toolCallIds.some((id) => ids.has(id)));
+      const target = use(asked?.scope ?? scope);
+      if (target.side.preparing) throw busyError();
+      return target;
+    }
+
+    if (known.some(({ side }) => isBusy(side) && side.requestKey === key)) throw busyError();
+    const free = known.filter(({ side }) => !isBusy(side));
+    const waiting = free.filter(({ side }) => side.turn?.state === "awaiting_tools");
+    const seen = waiting.length > 0 ? historyToolCallIds(plan.history) : new Set<string>();
+    const next =
+      waiting.find(({ side }) => side.toolCallIds.some((id) => seen.has(id))) ??
+      free.find(
+        ({ side }) =>
+          side.turn?.state === "done" && side.inputFingerprint === plan.historyFingerprint
+      ) ??
+      waiting[0];
+    if (next) return use(next.scope);
+    const open = lanes.find((lane) => {
+      const side = this.sides.get(scopeKey(lane));
+      return !side || !isBusy(side);
+    });
+    if (!open) throw busyError();
+    return use(open);
+  }
+
+  private async prepareLane(
+    input: AgyAcpChatInput,
+    side: ConversationSide,
+    plan: ReturnType<typeof planAgyAcpTurn>,
+    validated: ReturnType<typeof validateAgyAcpChatRequest>,
+    ignored: string[]
+  ): Promise<AgyAcpTurn> {
     if (plan.kind === "tool_results") {
       const turn = side.turn;
       // A continuation leg that already received these exact tool results and then failed with a
@@ -268,17 +402,8 @@ export class AgyAcpConnectionRuntime {
     if (side.turn && (side.turn.state === "done" || side.turn.state === "failed")) {
       // A paused turn can die with no HTTP leg attached (tool timeout, crash).
       this.markIdle(input.scope);
-    } else if (
-      side.turn &&
-      (side.turn.state === "running" || side.turn.state === "awaiting_tools")
-    ) {
-      if (side.turn.state === "running") {
-        throw new AgyAcpBridgeError(
-          "Antigravity ACP conversation already has an active request",
-          "agy_acp_conversation_busy",
-          409
-        );
-      }
+    } else if (side.turn) {
+      // pickLane never hands out a lane whose turn is running.
       // A new user message instead of tool results abandons the pending batch.
       side.turn.cancel();
       this.markIdle(input.scope);
@@ -410,9 +535,9 @@ export class AgyAcpConnectionRuntime {
     // listing again, for any later session with the same descriptor (agy 1.5.x, 2026-12-12).
     // The broker names the catalog file by its fingerprint, so a changed catalog is a new server
     // that agy must load and list; an unchanged one is reused, which is healthy.
-    const catalogKey = side.catalogKey ?? "";
     // A tool-free request gets no client-tool server at all, so agy offers the model none.
     const options = { mcpServers: needsTools ? [side.binding.mcpServer] : [] };
+    const catalogFile = side.binding.catalogFile;
     await this.supervisor.start();
     for (let attempt = 1; ; attempt += 1) {
       const known = this.registry.get(scope);
@@ -420,7 +545,10 @@ export class AgyAcpConnectionRuntime {
       const listedBefore = side.binding.catalogListedAt();
       const conversation = await this.registry.resolve(scope, options);
       if (!needsTools || !opensSession) return conversation;
-      const loadedKey = `${this.supervisor.generation}:${catalogKey}`;
+      if (side.toolsGeneration !== this.supervisor.generation) {
+        side.toolsGeneration = this.supervisor.generation;
+        side.toolsLoaded.clear();
+      }
       const listedNow = () => {
         const listedAt = side.binding.catalogListedAt();
         return listedAt !== null && listedAt !== listedBefore;
@@ -428,11 +556,11 @@ export class AgyAcpConnectionRuntime {
       // No listing at all: agy reused the server it already loaded for this catalog. A server
       // that failed to load is never reused (agy retries it and lists), so only a server we
       // verified earlier in this process can be silently reused.
-      if (!listedNow() && side.toolsLoaded === loadedKey) return conversation;
+      if (!listedNow() && side.toolsLoaded.has(catalogFile)) return conversation;
       if (await this.settles(listedNow, LISTING_REPORT_WAIT_MS)) {
         await delay(CANCEL_REPORT_GRACE_MS);
         if (listedNow()) {
-          side.toolsLoaded = loadedKey;
+          side.toolsLoaded.add(catalogFile);
           return conversation;
         }
       }
@@ -557,6 +685,8 @@ export class AgyAcpConnectionRuntime {
   ): AsyncGenerator<AgyAcpTurnEvent> {
     for await (const event of turn.nextLeg(signal)) {
       if (event.type === "tool_calls") {
+        const side = this.sides.get(scopeKey(scope));
+        if (side) side.toolCallIds = turn.pendingToolCallIds;
         this.registry.transition(scope, "model-running", "waiting-for-client-tool");
       } else if (event.type === "done" || event.type === "error") {
         this.markIdle(scope);
@@ -581,7 +711,11 @@ export class AgyAcpConnectionRuntime {
       side = {
         binding: this.broker.bind(),
         catalogKey: null,
-        toolsLoaded: null,
+        toolsLoaded: new Set(),
+        toolsGeneration: -1,
+        toolCallIds: [],
+        requestKey: null,
+        preparing: false,
         inputFingerprint: null,
         systemPromptAppend: null,
         modelId: null,
@@ -600,7 +734,9 @@ export class AgyAcpConnectionRuntime {
     if (this.sides.size < limit) return;
     const idle = [...this.sides.entries()]
       .filter(
-        ([, side]) => !side.turn || side.turn.state === "done" || side.turn.state === "failed"
+        ([, side]) =>
+          !side.preparing &&
+          (!side.turn || side.turn.state === "done" || side.turn.state === "failed")
       )
       .sort((a, b) => a[1].touchedAt - b[1].touchedAt);
     for (const [key, side] of idle.slice(0, this.sides.size - limit + 1)) {

@@ -168,7 +168,12 @@ const textUpdate = (sessionId, text) =>
 async function runToolPrompt(message, params) {
   const sessionId = params.sessionId;
   const session = sessionMcp.get(sessionId) || { client: null, tools: [] };
-  const plan = JSON.parse(fs.readFileSync(path.join(appDataDir, "tool-plan.json"), "utf8"));
+  // The plan file decides which tools the "model" calls; without it, the prompt names the tool.
+  const planFile = path.join(appDataDir, "tool-plan.json");
+  const named = /call the tool (\w+)/.exec(promptText(params.prompt));
+  const plan = fs.existsSync(planFile)
+    ? JSON.parse(fs.readFileSync(planFile, "utf8"))
+    : { calls: [{ name: named && named[1], arguments: { q: "x" } }] };
   const mcp = session.client;
   if (!mcp || !session.tools.some((tool) => tool.name === "submit_tool_batch")) {
     textUpdate(sessionId, "no client tools were listed for this session");
@@ -298,12 +303,13 @@ function handle(message) {
         },
       });
     }
-    sessionSequence += 1;
-    return void connectSessionMcp("session-" + sessionSequence, params.mcpServers || []).then(() =>
+    // Fixed now: other sessions may open while this one connects its MCP servers.
+    const sessionId = "session-" + ++sessionSequence;
+    return void connectSessionMcp(sessionId, params.mcpServers || []).then(() =>
       send({
       id: message.id,
       result: {
-        sessionId: "session-" + sessionSequence,
+        sessionId,
         models: {
           currentModelId: "gemini-4-neon-high",
           availableModels: [

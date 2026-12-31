@@ -33,6 +33,8 @@ export type AgyAcpBrokerBinding = {
    * `session/new` / `session/load` and stay fixed for the session.
    */
   setCatalog(tools: AgyAcpBrokerTool[]): void;
+  /** File of the current catalog; the same tools always get the same file. */
+  readonly catalogFile: string;
   /**
    * When agy last listed the current catalog (epoch ms, as reported by the shim after it
    * replied), or null when it has not since `setCatalog`, or agy cancelled that listing (it gives
@@ -137,7 +139,12 @@ async function handle(message) {
     return;
   }
   if (message.method === "tools/call") {
-    const reply = await broker({ op: "call", name: params.name, arguments: params.arguments });
+    const reply = await broker({
+      op: "call",
+      name: params.name,
+      arguments: params.arguments,
+      catalog: catalogFile || "",
+    });
     const text = typeof reply.text === "string" ? reply.text : "Client tool call failed.";
     return send({
       id,
@@ -257,6 +264,9 @@ export class AgyAcpToolBroker {
             : baseEnv,
         };
       },
+      get catalogFile() {
+        return state.catalogFile;
+      },
       setCatalog: (tools) => {
         state.catalog = tools.map((tool) => ({ ...tool }));
         state.listings.clear();
@@ -363,7 +373,10 @@ export class AgyAcpToolBroker {
     }
     if (frame.op !== "call") return { error: "unsupported_op" };
     const name = typeof frame.name === "string" ? frame.name : "";
-    if (!turn || !state.catalog.some((tool) => tool.name === name)) {
+    // agy keeps the servers of earlier catalogs running: a late call from an abandoned session must
+    // not reach the turn that now runs with other tools.
+    const current = frame.catalog === state.catalogFile;
+    if (!turn || !current || !state.catalog.some((tool) => tool.name === name)) {
       return { text: "No client tools are available for this step.", isError: true };
     }
     try {

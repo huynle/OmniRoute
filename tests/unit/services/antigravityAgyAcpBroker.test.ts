@@ -120,6 +120,37 @@ test("serves the current turn tool catalog and forwards calls through the MCP sh
   }
 });
 
+test("a call from a server with an earlier catalog never reaches the current turn", async () => {
+  const broker = await startBroker();
+  const binding = broker.bind();
+  const catalog = (description: string) => [
+    { name: "submit_tool_batch", description, inputSchema: { type: "object" } },
+  ];
+  const calls: unknown[] = [];
+  binding.setCatalog(catalog("first"));
+  const earlier = launchShim(binding.mcpServer);
+  binding.setCatalog(catalog("second"));
+  const current = launchShim(binding.mcpServer);
+  binding.setTurn({
+    onCall: async (name) => {
+      calls.push(name);
+      return { text: "ok", isError: false };
+    },
+  });
+  const call = { name: "submit_tool_batch", arguments: { calls: [] } };
+  try {
+    const refused = await earlier.request("tools/call", call);
+    assert.equal((refused.result as JsonRecord).isError, true);
+    assert.deepEqual(calls, []);
+    const served = await current.request("tools/call", call);
+    assert.equal((served.result as JsonRecord).isError, false);
+    assert.equal(calls.length, 1);
+  } finally {
+    earlier.close();
+    current.close();
+  }
+});
+
 test("serves the session catalog even before a turn starts, as agy lists tools at session creation", async () => {
   const broker = await startBroker();
   const binding = broker.bind();
