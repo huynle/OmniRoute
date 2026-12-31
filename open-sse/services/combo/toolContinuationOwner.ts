@@ -21,8 +21,13 @@ export type ToolContinuationOwner = {
   expiresAt: number;
 };
 
-const TTL_MS = 45 * 60_000;
-const MAX_OWNERS = 1_000;
+/**
+ * How long a tool may run before its result is refused. Agents run builds and test suites as one
+ * tool call: 48 to 80 minutes were seen in production, and 45 minutes refused them with a 409.
+ */
+const TTL_MS = 4 * 60 * 60_000;
+/** Mostly calls whose result never came: an answered call replaces or removes its entry. */
+const MAX_OWNERS = 4_000;
 const owners = new Map<string, ToolContinuationOwner[]>();
 
 function record(value: unknown): JsonRecord | null {
@@ -51,18 +56,15 @@ function prune(now = Date.now()): void {
     if (live.length > 0) owners.set(ownerKey, live);
     else owners.delete(ownerKey);
   }
-  let total = [...owners.values()].reduce((sum, batches) => sum + batches.length, 0);
-  while (total > MAX_OWNERS) {
-    const oldestKey = owners.keys().next().value as string | undefined;
-    if (!oldestKey) break;
-    const batches = owners.get(oldestKey);
-    if (!batches?.length) {
-      owners.delete(oldestKey);
-      continue;
-    }
-    batches.shift();
-    total -= 1;
-    if (batches.length === 0) owners.delete(oldestKey);
+  const total = [...owners.values()].reduce((sum, batches) => sum + batches.length, 0);
+  if (total <= MAX_OWNERS) return;
+  const oldestFirst = [...owners]
+    .flatMap(([ownerKey, batches]) => batches.map((owner) => ({ ownerKey, owner })))
+    .sort((a, b) => a.owner.expiresAt - b.owner.expiresAt);
+  for (const { ownerKey, owner } of oldestFirst.slice(0, total - MAX_OWNERS)) {
+    const remaining = (owners.get(ownerKey) ?? []).filter((candidate) => candidate !== owner);
+    if (remaining.length > 0) owners.set(ownerKey, remaining);
+    else owners.delete(ownerKey);
   }
 }
 

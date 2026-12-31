@@ -478,20 +478,43 @@ test("a justified empty completion clears ownership and process restart loses it
   );
 });
 
-test("expired ownership is pruned and cannot resume", async () => {
+async function withClock(run: (advance: (ms: number) => void) => Promise<void>): Promise<void> {
   const originalNow = Date.now;
   let now = 1_000_000;
   Date.now = () => now;
   try {
+    await run((ms) => {
+      now += ms;
+    });
+  } finally {
+    Date.now = originalNow;
+  }
+}
+
+// Prod 2026-10-25 to 12-29: 12 of 20 "ownership is unavailable" 409s were tools that ran 48 to
+// 80 minutes, just past the 45 minutes an entry used to live.
+for (const minutes of [46, 80, 180]) {
+  test(`a tool that ran ${minutes} minutes returns to the connection that called it`, async () => {
+    await withClock(async (advance) => {
+      await recordJson({ scope, responseBody: toolResponse("call-slow"), connectionId: "cx-slow" });
+      advance(minutes * 60_000);
+      const body = resultBody("call-slow");
+      assert.equal(getToolContinuationOwner({ scope, comboName, body })?.connectionId, "cx-slow");
+      const other = { ...scope, ownerId: "someone-else" };
+      assert.equal(getToolContinuationOwner({ scope: other, comboName, body }), null);
+    });
+  });
+}
+
+test("expired ownership is pruned and cannot resume", async () => {
+  await withClock(async (advance) => {
     await recordJson({ scope, responseBody: toolResponse("call-expired") });
-    now += 46 * 60_000;
+    advance(4 * 60 * 60_000 + 1);
     assert.equal(
       getToolContinuationOwner({ scope, comboName, body: resultBody("call-expired") }),
       null
     );
-  } finally {
-    Date.now = originalNow;
-  }
+  });
 });
 
 test("a previously verified connection fails closed when it disappears", async () => {
@@ -510,30 +533,47 @@ test("a previously verified connection fails closed when it disappears", async (
   );
 });
 
-test("bounded registry evicts old batches and retains recent batches", async () => {
-  for (let index = 0; index <= 1_000; index += 1) {
+const LIMIT = 4_000;
+
+async function fill(count: number): Promise<void> {
+  for (let index = 0; index < count; index += 1) {
     await recordJson({
       scope: { ownerId: `owner-${index}`, conversationId: `conversation-${index}` },
       responseBody: toolResponse(`call-${index}`),
     });
   }
+}
 
-  assert.equal(
+test("bounded registry evicts old batches and retains recent batches", async () => {
+  await fill(LIMIT + 1);
+  const owner = (index: number) =>
     getToolContinuationOwner({
-      scope: { ownerId: "owner-0", conversationId: "conversation-0" },
+      scope: { ownerId: `owner-${index}`, conversationId: `conversation-${index}` },
       comboName,
-      body: resultBody("call-0"),
-    }),
-    null
-  );
-  assert.equal(
-    getToolContinuationOwner({
-      scope: { ownerId: "owner-1000", conversationId: "conversation-1000" },
-      comboName,
-      body: resultBody("call-1000"),
-    })?.connectionId,
-    "cx-json"
-  );
+      body: resultBody(`call-${index}`),
+    });
+  assert.equal(owner(0), null);
+  assert.equal(owner(1)?.connectionId, "cx-json");
+  assert.equal(owner(LIMIT)?.connectionId, "cx-json");
+});
+
+test("a full registry drops the oldest batch, not the newest one of a long conversation", async () => {
+  await withClock(async (advance) => {
+    await recordJson({ scope, responseBody: toolResponse("call-abandoned") });
+    advance(1);
+    await fill(LIMIT - 1);
+    advance(1);
+    await recordJson({ scope, responseBody: toolResponse("call-newest") });
+    advance(1);
+    await recordJson({
+      scope: { ownerId: "owner-last", conversationId: "conversation-last" },
+      responseBody: toolResponse("call-last"),
+    });
+    const owner = (id: string) =>
+      getToolContinuationOwner({ scope, comboName, body: resultBody(id) });
+    assert.equal(owner("call-abandoned"), null);
+    assert.equal(owner("call-newest")?.connectionId, "cx-json");
+  });
 });
 
 test("an old tool result in history does not pin a later ordinary user turn", async () => {
