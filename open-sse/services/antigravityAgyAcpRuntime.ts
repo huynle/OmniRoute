@@ -61,7 +61,7 @@ type ConversationSide = {
   toolsGeneration: number;
   /** Tool calls handed to the client by the latest batch: its results belong to this lane. */
   toolCallIds: string[];
-  /** Identity of the latest request, to tell a duplicate from a second request. */
+  /** Identity of the message this lane works on, to tell a duplicate from a second request. */
   requestKey: string | null;
   /** A session is being prepared for a request: until its turn runs, no other request may use it. */
   preparing: boolean;
@@ -213,6 +213,19 @@ function isBusy(side: ConversationSide): boolean {
   return side.preparing || side.turn?.state === "running";
 }
 
+/** Tool calls the client's history shows, whether or not it holds results for them. */
+function historyToolCallIds(history: JsonRecord[]): Set<string> {
+  const ids = new Set<string>();
+  for (const message of history) {
+    if (typeof message.tool_call_id === "string") ids.add(message.tool_call_id);
+    if (!Array.isArray(message.tool_calls)) continue;
+    for (const call of message.tool_calls as Array<JsonRecord | null>) {
+      if (typeof call?.id === "string") ids.add(call.id);
+    }
+  }
+  return ids;
+}
+
 /** Built on the input's existing fingerprint: hashing a long conversation again would stall the event loop. */
 function requestKey(
   input: AgyAcpChatInput,
@@ -277,7 +290,8 @@ export class AgyAcpConnectionRuntime {
     const { scope, side } = this.pickLane(request.scope, plan, key);
     const input = { ...request, scope };
     side.preparing = true;
-    side.requestKey = key;
+    // Tool results belong to the message already being worked on, and may yet be refused.
+    if (plan.kind === "user") side.requestKey = key;
     try {
       return { input, turn: await this.prepareLane(input, side, plan, validated, ignored) };
     } finally {
@@ -287,8 +301,9 @@ export class AgyAcpConnectionRuntime {
 
   /**
    * Choose the agy session a request may use, so that none ever runs with another request's tools.
-   * Tool results go back to the turn that asked for them; a new message goes to the lane whose
-   * history it continues, else abandons a pending tool batch, else takes a free lane.
+   * Tool results go back to the turn that asked for them. A new message abandons the pending tool
+   * batch its own history contains; else it goes to the lane it continues, else abandons any
+   * pending batch, else takes a free lane.
    */
   private pickLane(
     scope: AgyAcpConversationScope,
@@ -315,11 +330,15 @@ export class AgyAcpConnectionRuntime {
 
     if (known.some(({ side }) => isBusy(side) && side.requestKey === key)) throw busyError();
     const free = known.filter(({ side }) => !isBusy(side));
+    const waiting = free.filter(({ side }) => side.turn?.state === "awaiting_tools");
+    const seen = waiting.length > 0 ? historyToolCallIds(plan.history) : new Set<string>();
     const next =
+      waiting.find(({ side }) => side.toolCallIds.some((id) => seen.has(id))) ??
       free.find(
         ({ side }) =>
           side.turn?.state === "done" && side.inputFingerprint === plan.historyFingerprint
-      ) ?? free.find(({ side }) => side.turn?.state === "awaiting_tools");
+      ) ??
+      waiting[0];
     if (next) return use(next.scope);
     const open = lanes.find((lane) => {
       const side = this.sides.get(scopeKey(lane));

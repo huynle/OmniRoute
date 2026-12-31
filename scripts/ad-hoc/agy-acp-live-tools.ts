@@ -4,9 +4,13 @@
  * Step 1 opens sessions like real requests do, but stops before the prompt: no model request.
  * Step 2 (`--with-prompts`) lets the model call the tools. The whole run sends at most 12 prompts.
  *
- * agy signs in by itself with the login it already has. This script never starts a login, never
- * reads one, and prints no model text and no account: only its results, and OmniRoute's own warnings
- * with their error codes.
+ * agy signs in by itself with the login it already has; this script never runs `agy acp --login` and
+ * never reads a login. On a Mac that login is in the Keychain, which agy also finds from an empty
+ * profile. WITHOUT a valid login agy may open a browser sign-in by itself (not tested): close it, a
+ * sign-in would replace the login agy normally uses. The check stops at the first login or start
+ * error.
+ *
+ * It prints only its own results and error codes: no text from agy or the model, no account.
  * It works in a new temporary profile, removed at the end.
  *
  * Usage:
@@ -40,19 +44,46 @@ const tool = (name: string) => ({
 const useTool = (name: string) =>
   `Please use tools: call the tool ${name} once with q set to "x". Then answer with only the code word it returned.`;
 
-export async function runLiveToolsCheck(options: {
+/** Keeps OmniRoute's log lines off the console: they can carry agy's own text. */
+async function withSilentConsole<T>(run: () => Promise<T>): Promise<T> {
+  const names = ["debug", "log", "info", "warn", "error"] as const;
+  const original = names.map((name) => console[name]);
+  names.forEach((name) => {
+    console[name] = () => {};
+  });
+  try {
+    return await run();
+  } finally {
+    names.forEach((name, index) => {
+      console[name] = original[index];
+    });
+  }
+}
+
+type CheckOptions = {
   binaryPath: string;
   profileDir: string;
   withPrompts: boolean;
   /** Can only lower the limit. */
   maxPrompts?: number;
   print?: (line: string) => void;
-}): Promise<{ failures: number; prompts: number }> {
+};
+
+export function runLiveToolsCheck(
+  options: CheckOptions
+): Promise<{ failures: number; prompts: number }> {
+  const print = options.print ?? console.log.bind(console);
+  return withSilentConsole(() => check({ ...options, print }));
+}
+
+async function check(
+  options: CheckOptions & { print: (line: string) => void }
+): Promise<{ failures: number; prompts: number }> {
   const { AgyAcpConnectionRuntime } =
     await import("../../open-sse/services/antigravityAgyAcpRuntime.ts");
   const { AgyAcpBridgeError } =
     await import("../../open-sse/services/antigravityAgyAcpSupervisor.ts");
-  const print = options.print ?? console.log;
+  const { print } = options;
   const cwd = path.join(options.profileDir, "workspace");
   fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
   const runtime = new AgyAcpConnectionRuntime({
@@ -79,7 +110,7 @@ export async function runLiveToolsCheck(options: {
     return sendPrompt(...args);
   };
 
-  const check = (name: string, problem: string | null) => {
+  const report = (name: string, problem: string | null) => {
     if (problem) failures += 1;
     print(`${problem ? "FAIL" : "ok  "} ${name}${problem ? `: ${problem}` : ""}`);
   };
@@ -94,6 +125,9 @@ export async function runLiveToolsCheck(options: {
     });
     const body = (await response.json()) as JsonRecord;
     const code = (body.error as JsonRecord | undefined)?.code;
+    if (code === "agy_acp_login_required") {
+      throw new AgyAcpBridgeError("agy has no usable login", code, 503);
+    }
     const choice = (body.choices as JsonRecord[] | undefined)?.[0];
     const message = (choice?.message ?? {}) as { content?: string; tool_calls?: ToolCall[] };
     return { status: response.status, code: code ? String(code) : null, message };
@@ -133,9 +167,11 @@ export async function runLiveToolsCheck(options: {
   };
 
   try {
+    // Signs in once. Without a usable login it ends here, before any request.
+    await supervisor.start();
     const sequence = randomUUID();
     for (const [index, name] of ["read_alpha", "read_beta", "read_alpha", "read_beta"].entries()) {
-      check(`request ${index + 1} in one conversation, tool ${name}`, await turn(sequence, name));
+      report(`request ${index + 1} in one conversation, tool ${name}`, await turn(sequence, name));
     }
     for (const mainFirst of [true, false]) {
       const conversation = randomUUID();
@@ -146,10 +182,10 @@ export async function runLiveToolsCheck(options: {
       const second = mainFirst ? title() : main();
       const results = await Promise.all([first, second]);
       const order = mainFirst ? "main request first" : "title request first";
-      check(`two at once, ${order}: main request`, results[mainFirst ? 0 : 1]);
-      check(`two at once, ${order}: title request`, results[mainFirst ? 1 : 0]);
+      report(`two at once, ${order}: main request`, results[mainFirst ? 0 : 1]);
+      report(`two at once, ${order}: title request`, results[mainFirst ? 1 : 0]);
     }
-    check(
+    report(
       "one agy process for everything",
       supervisor.generation === 1 ? null : `${supervisor.generation} processes started`
     );
@@ -160,16 +196,20 @@ export async function runLiveToolsCheck(options: {
   return { failures, prompts };
 }
 
+class UsageError extends Error {}
+
 async function main(): Promise<number> {
   const binaryPath = process.env.AGY_BIN;
   if (!binaryPath || !path.isAbsolute(binaryPath))
-    throw new Error("Set AGY_BIN to agy's full path");
-  if (process.env.KUBERNETES_SERVICE_HOST) throw new Error("Not in a cluster: local testing only");
+    throw new UsageError("Set AGY_BIN to agy's full path");
+  if (process.env.KUBERNETES_SERVICE_HOST)
+    throw new UsageError("Not in a cluster: local testing only");
   process.env.APP_LOG_TO_FILE = "false";
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-live-"));
   try {
     const version = execFileSync(binaryPath, ["--version"], {
       encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
       env: { HOME: profileDir, PATH: process.env.PATH },
       timeout: 20_000,
     });
@@ -190,8 +230,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   main().then(
     (code) => process.exit(code),
     (error: unknown) => {
+      // Only our own messages: other errors can quote agy's output.
       const { code } = error as { code?: string };
-      console.error("check failed:", code ?? (error instanceof Error ? error.message : "unknown"));
+      const text = error instanceof UsageError ? error.message : (code ?? "unexpected error");
+      console.error("check failed:", text);
       process.exit(1);
     }
   );

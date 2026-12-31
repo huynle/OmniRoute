@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { createFakeAgyAcp, readFakeAgyLog } from "../../helpers/fakeAgyAcp.ts";
+import { createFakeAgyAcp, readFakeAgyLog, waitForFakeAgyLog } from "../../helpers/fakeAgyAcp.ts";
 
 const { AgyAcpConnectionRuntime } =
   await import("../../../open-sse/services/antigravityAgyAcpRuntime.ts");
@@ -233,4 +233,46 @@ test("a conversation is not evicted while its session is being set up", async ()
     }),
   ]);
   assert.deepEqual([await outcome(a), await outcome(b)], ["200", "200"]);
+});
+
+// Found in review of huynle/OmniRoute#6.
+test("a new message abandons the tool batch in its own history, not another request's", async () => {
+  const { runtime } = fixture();
+  const a = [user("please use tools: call the tool get_weather, a")];
+  const b = [user("please use tools: call the tool get_calendar, b")];
+  const [askedA, askedB] = await Promise.all([
+    ask(runtime, a, [weather]),
+    ask(runtime, b, [calendar]),
+  ]);
+  const callsA = await toolCalls(askedA);
+  const callsB = await toolCalls(askedB);
+  assert.deepEqual([callsA.length, callsB.length], [1, 1]);
+
+  const interrupted = [...answered(b, callsB, "stopped"), user("do this instead")];
+  assert.equal(await outcome(await ask(runtime, interrupted, [calendar])), "200");
+
+  const done = await ask(runtime, answered(a, callsA, "sunny"), [weather]);
+  assert.equal(await outcome(done), "200");
+  assert.match(JSON.stringify(await done.json()), /sunny/);
+  // B's batch is gone: a late result for it is refused.
+  const late = await ask(runtime, answered(b, callsB, "late"), [calendar]);
+  assert.match(await outcome(late), /^409 /);
+});
+
+test("a refused tool result does not switch off the duplicate check", async () => {
+  const { profileDir, runtime } = fixture("slow");
+  const abort = new AbortController();
+  const running = ask(runtime, [user("one")], undefined, abort.signal);
+  await waitForFakeAgyLog(profileDir, "frames.jsonl", (frame) => frame.method === "session/prompt");
+  const stray = { id: "call_unknown", function: { name: "get_weather", arguments: "{}" } };
+  const refused = await ask(runtime, answered([user("other")], [stray], "x"));
+  assert.match(await outcome(refused), /^409 /);
+  const again = ask(runtime, [user("one")], undefined, abort.signal);
+  // The "slow" agy never answers: a duplicate that is let in would wait for ever.
+  const timer = setTimeout(() => abort.abort(), 1_000);
+  assert.equal(await outcome(await again), "409 agy_acp_conversation_busy");
+  clearTimeout(timer);
+  assert.equal(frames(profileDir, "session/prompt").length, 1);
+  abort.abort();
+  await running;
 });
