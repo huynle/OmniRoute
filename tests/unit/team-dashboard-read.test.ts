@@ -177,7 +177,8 @@ test("handler transfer checks expected source inside transaction and preserves h
   assert.equal(teams.getActiveBillingTeamForApiKey(admin.id)?.id, destination.id);
   assert.equal(teams.listApiKeyBillingHistory(admin.id).length, 3);
   // Omitted fourth argument keeps legacy assignment semantics.
-  teams.assignApiKeyBillingTeam(admin.id, source.id, "2027-01-01T00:00:00.000Z");
+  // Must be later than the PUT above, which assigns at the current time.
+  teams.assignApiKeyBillingTeam(admin.id, source.id, new Date(Date.now() + 60_000).toISOString());
   assert.equal(teams.getActiveBillingTeamForApiKey(admin.id)?.id, source.id);
 });
 
